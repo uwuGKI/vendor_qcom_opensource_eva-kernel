@@ -1,9 +1,9 @@
-KBUILD_EXTRA_SYMBOLS += $(wildcard $(obj)/../platform-drivers/drivers/foundation/*Module.symvers) $(wildcard $(obj)/../platform-drivers/drivers/mm_prereqs/*Module.symvers) $(wildcard $(obj)/../platform-drivers/*Module.symvers) $(wildcard $(obj)/../synx-kernel/*Module.symvers) $(wildcard $(obj)/../platform-drivers/drivers/subsys_fastrpc/*Module.symvers)
-ccflags-y += -I$(abspath $(src)/../platform-drivers/drivers/mm_prereqs/pub_inc) -I$(abspath $(src)/../platform-drivers/drivers/mm_prereqs/pub_inc/uapi)
+KBUILD_EXTRA_SYMBOLS += $(wildcard $(obj)/../platform-drivers/*Module.symvers) $(wildcard $(obj)/../mm-drivers/*Module.symvers) $(wildcard $(obj)/../mmrm-driver/*Module.symvers)
+ccflags-y += -I$(abspath $(src)/../mm-drivers/include) -I$(abspath $(src)/../mmrm-driver/include) -I$(abspath $(src)/../mm-drivers/include/uapi) -I$(abspath $(src)/../mmrm-driver/include/uapi)
 # SPDX-License-Identifier: GPL-2.0-only
 ccflags-y += -I$(src)/../platform-drivers/include/shared_compat/include \
 	-I$(src)/include/uapi/eva \
-	-I$(src)/../synx-kernel \
+	-I$(src)/../platform-drivers/drivers/media/platform/msm/synx \
 	-DCONFIG_MSM_MMRM=1 -DCONFIG_EVA_KALAMA=1 \
 	-DCONFIG_MSM_ADSPRPC_MODULE=1
 

@@ -8,6 +8,7 @@
 #define _MSM_CVP_BUF_H_
 
 #include <linux/poll.h>
+#include <linux/iosys-map.h>
 #include <linux/types.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
@@ -67,6 +68,7 @@ struct cvp_dma_mapping_info {
 };
 
 struct msm_cvp_smem {
+	struct iosys_map vmap;
 	struct list_head list;
 	atomic_t refcount;
 	struct dma_buf *dma_buf;
@@ -168,6 +170,7 @@ int print_smem(u32 tag, const char *str,
 int msm_cvp_smem_alloc(size_t size, u32 align, int map_kernel,
 			void  *res, struct msm_cvp_smem *smem);
 int msm_cvp_smem_free(struct msm_cvp_smem *smem);
+bool msm_cvp_has_secure_nonpixel_bank(struct msm_cvp_platform_resources *res);
 struct context_bank_info *msm_cvp_smem_get_context_bank(
 				struct msm_cvp_platform_resources *res,
 				unsigned int flags);

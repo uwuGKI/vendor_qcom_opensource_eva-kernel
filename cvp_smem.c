@@ -7,51 +7,16 @@
 #include <linux/dma-heap.h>
 #include <linux/dma-direction.h>
 #include <linux/iommu.h>
-#include <linux/msm_dma_iommu_mapping.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/mem-buf.h>
 #include <linux/slab.h>
 #include <linux/types.h>
-#include <linux/qcom-dma-mapping.h>
-#include <linux/version.h>
+#include <linux/iosys-map.h>
 #include "msm_cvp_core.h"
 #include "msm_cvp_debug.h"
 #include "msm_cvp_resources.h"
 #include "cvp_core_hfi.h"
 #include "msm_cvp_dsp.h"
-
-static void * __cvp_dma_buf_vmap(struct dma_buf *dbuf)
-{
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0))
-	return dma_buf_vmap(dbuf);
-#else
-	struct dma_buf_map map;
-	void *dma_map;
-	int err;
-
-	err = dma_buf_vmap(dbuf, &map);
-	dma_map = err ? NULL : map.vaddr;
-	if (!dma_map)
-		dprintk(CVP_ERR, "map to kvaddr failed\n");
-
-	return dma_map;
-#endif
-}
-
-static void __cvp_dma_buf_vunmap(struct dma_buf *dbuf, void *vaddr)
-{
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0))
-	dma_buf_vunmap(dbuf, vaddr);
-#else
-	struct dma_buf_map map = { \
-			.vaddr = vaddr, \
-			.is_iomem = false, \
-	};
-
-	if (vaddr)
-		dma_buf_vunmap(dbuf, &map);
-#endif
-}
 
 static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 	dma_addr_t *iova, u32 flags, struct msm_cvp_platform_resources *res,
@@ -97,15 +62,12 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 		 * required buffer size
 		 */
 		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
-		if (res->sys_cache_present)
-			attach->dma_map_attrs |=
-				DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
 
-		table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+		table = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR_OR_NULL(table)) {
-			dprintk(CVP_ERR, "Failed to map table %d\n", PTR_ERR(table));
+			dprintk(CVP_ERR, "Failed to map table %ld\n", PTR_ERR(table));
 			dprintk(CVP_ERR,
-				"Mapping detail dma_buf 0x%llx, %s, size %#x\n",
+				"Mapping detail dma_buf %pK, %s, size %#zx\n",
 				dbuf, dbuf->name, dbuf->size);
 			rc = PTR_ERR(table) ?: -ENOMEM;
 			goto mem_map_table_failed;
@@ -130,12 +92,12 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 		mapping_info->buf = dbuf;
 		mapping_info->cb_info = (void *)cb;
 	} else {
-		dprintk(CVP_MEM, "iommu not present, use phys mem addr\n");
+		return -ENODEV;
 	}
 
 	return 0;
 mem_map_sg_failed:
-	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment_unlocked(attach, table, DMA_BIDIRECTIONAL);
 mem_map_table_failed:
 	dma_buf_detach(dbuf, attach);
 mem_buf_attach_failed:
@@ -160,7 +122,7 @@ static int msm_dma_put_device_address(u32 flags,
 		return -EINVAL;
 	}
 
-	dma_buf_unmap_attachment(mapping_info->attach,
+	dma_buf_unmap_attachment_unlocked(mapping_info->attach,
 		mapping_info->table, DMA_BIDIRECTIONAL);
 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
 
@@ -245,9 +207,11 @@ int msm_cvp_map_smem(struct msm_cvp_inst *inst,
 		goto exit;
 	}
 	temp = (u32)iova;
-	if ((dma_addr_t)temp != iova) {
-		dprintk(CVP_ERR, "iova(%pa) truncated to %#x", &iova, temp);
-		rc = -EINVAL;
+	if ((dma_addr_t)temp != iova || dma_buf->size > U32_MAX ||
+	    dma_buf->size > (u64)U32_MAX + 1 - temp) {
+		dprintk(CVP_ERR, "DMA range at %pad exceeds 32 bits\n", &iova);
+		msm_dma_put_device_address(smem->flags, &smem->mapping_info);
+		rc = -ERANGE;
 		goto exit;
 	}
 
@@ -304,7 +268,7 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
 	int rc = 0;
 	struct dma_buf *dbuf = NULL;
 	struct dma_heap *heap = NULL;
-	struct mem_buf_lend_kernel_arg arg;
+	struct mem_buf_lend_kernel_arg arg = {};
 	int vmids[1];
 	int perms[1];
 
@@ -316,24 +280,27 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
 	align = ALIGN(align, SZ_4K);
 	size = ALIGN(size, SZ_4K);
 
-	if (is_iommu_present(res)) {
-		heap = dma_heap_find("qcom,system");
-		dprintk(CVP_MEM, "%s size %zx align %d flag %d\n",
-		__func__, size, align, mem->flags);
-	} else {
-		dprintk(CVP_ERR,
-		"No IOMMU CB: allocate shared memory heap size %zx align %d\n",
-		size, align);
-	}
+	if (!is_iommu_present(res))
+		return -ENODEV;
+
+	/*
+	 * Verify target context bank exists BEFORE allocating or calling
+	 * mem_buf_lend(). Lending qcom,system pages to VMID_CP_* unmaps them
+	 * from HLOS Stage-2; if context bank lookup subsequently fails,
+	 * dma_buf_put() returns Stage-2-unmapped pages to system_heap pool
+	 * and triggers an EL2 Gunyah Stage-2 Data Abort.
+	 */
+	if (!msm_cvp_smem_get_context_bank(res, mem->flags))
+		return -EIO;
+
+	heap = dma_heap_find("qcom,system");
+	if (!heap)
+		return -ENODEV;
 
 	dbuf = dma_heap_buffer_alloc(heap, size, 0, 0);
-	if (IS_ERR_OR_NULL(dbuf)) {
-		dprintk(CVP_ERR,
-			"Failed to allocate shared memory = %x bytes, %x %x\n",
-			size, mem->flags, PTR_ERR(dbuf));
-		rc = -ENOMEM;
-		goto fail_shared_mem_alloc;
-	}
+	dma_heap_put(heap);
+	if (IS_ERR_OR_NULL(dbuf))
+		return PTR_ERR(dbuf) ?: -ENOMEM;
 
 	perms[0] = PERM_READ | PERM_WRITE;
 	arg.nr_acl_entries = 1;
@@ -357,10 +324,6 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
 	if (!gfa_cv.dmabuf_f_op)
 		gfa_cv.dmabuf_f_op = (const struct file_operations *)dbuf->file->f_op;
 
-	mem->size = size;
-	mem->dma_buf = dbuf;
-	mem->kvaddr = NULL;
-
 	rc = msm_dma_get_device_address(dbuf, align, &iova, mem->flags,
 			res, &mem->mapping_info);
 	if (rc) {
@@ -368,36 +331,47 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
 			rc);
 		goto fail_device_address;
 	}
-	mem->device_addr = (u32)iova;
-	if ((dma_addr_t)mem->device_addr != iova) {
-		dprintk(CVP_ERR, "iova(%pa) truncated to %#x",
-			&iova, mem->device_addr);
-		goto fail_device_address;
+	if (iova > U32_MAX || size > (u64)U32_MAX + 1 - iova) {
+		dprintk(CVP_ERR, "DMA range at %pad exceeds 32 bits\n", &iova);
+		rc = -ERANGE;
+		goto fail_unmap;
 	}
 
 	if (map_kernel) {
-		dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
-		mem->kvaddr = __cvp_dma_buf_vmap(dbuf);
-		if (!mem->kvaddr) {
+		rc = dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+		if (rc)
+			goto fail_unmap;
+		rc = dma_buf_vmap_unlocked(dbuf, &mem->vmap);
+		if (rc) {
 			dprintk(CVP_ERR,
 				"Failed to map shared mem in kernel\n");
-			rc = -EIO;
 			goto fail_map;
 		}
+		if (mem->vmap.is_iomem || iosys_map_is_null(&mem->vmap)) {
+			dma_buf_vunmap_unlocked(dbuf, &mem->vmap);
+			rc = -EOPNOTSUPP;
+			goto fail_map;
+		}
+		mem->kvaddr = mem->vmap.vaddr;
 	}
 
+	mem->size = size;
+	mem->dma_buf = dbuf;
+	mem->device_addr = (u32)iova;
+
 	dprintk(CVP_MEM,
-		"%s: dma_buf=%pK,iova=%x,size=%d,kvaddr=%pK,flags=%#lx\n",
+		"%s: dma_buf=%pK,iova=%x,size=%d,kvaddr=%pK,flags=%#x\n",
 		__func__, mem->dma_buf, mem->device_addr, mem->size,
 		mem->kvaddr, mem->flags);
 	return rc;
 
 fail_map:
-	if (map_kernel)
-		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+	dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+	iosys_map_clear(&mem->vmap);
+fail_unmap:
+	msm_dma_put_device_address(mem->flags, &mem->mapping_info);
 fail_device_address:
-	dma_heap_buffer_free(dbuf);
-fail_shared_mem_alloc:
+	dma_buf_put(dbuf);
 	return rc;
 }
 
@@ -413,7 +387,8 @@ static int free_dma_mem(struct msm_cvp_smem *mem)
 	}
 
 	if (mem->kvaddr) {
-		__cvp_dma_buf_vunmap(mem->dma_buf, mem->kvaddr);
+		dma_buf_vunmap_unlocked(mem->dma_buf, &mem->vmap);
+		iosys_map_clear(&mem->vmap);
 		mem->kvaddr = NULL;
 		dma_buf_end_cpu_access(mem->dma_buf, DMA_BIDIRECTIONAL);
 	}
@@ -494,40 +469,45 @@ int msm_cvp_smem_cache_operations(struct dma_buf *dbuf,
 	return rc;
 }
 
-struct context_bank_info *msm_cvp_smem_get_context_bank(
+static struct context_bank_info *find_context_bank(
 	struct msm_cvp_platform_resources *res,
 	unsigned int flags)
 {
-	struct context_bank_info *cb = NULL, *match = NULL;
-	char *search_str;
-	char *non_secure_cb = "cvp_hlos";
-	char *secure_nonpixel_cb = "cvp_sec_nonpixel";
-	char *secure_pixel_cb = "cvp_sec_pixel";
-	bool is_secure = (flags & SMEM_SECURE) ? true : false;
+	struct context_bank_info *cb;
+	const char *name;
+	bool is_secure = flags & SMEM_SECURE;
 
 	if (flags & SMEM_PIXEL)
-		search_str = secure_pixel_cb;
+		name = "cvp_sec_pixel";
 	else if (flags & SMEM_NON_PIXEL)
-		search_str = secure_nonpixel_cb;
+		name = "cvp_sec_nonpixel";
 	else if (flags & SMEM_CAMERA)
-		search_str = secure_pixel_cb;
+		name = "cvp_sec_pixel";
 	else
-		search_str = non_secure_cb;
+		name = "cvp_hlos";
 
 	list_for_each_entry(cb, &res->context_banks, list) {
-		if (cb->is_secure == is_secure &&
-			!strcmp(search_str, cb->name)) {
-			match = cb;
-			break;
-		}
+		if (cb->is_secure == is_secure && !strcmp(name, cb->name))
+			return cb;
 	}
+	return NULL;
+}
 
-	if (!match)
+bool msm_cvp_has_secure_nonpixel_bank(struct msm_cvp_platform_resources *res)
+{
+	return find_context_bank(res, SMEM_SECURE | SMEM_NON_PIXEL) != NULL;
+}
+
+struct context_bank_info *msm_cvp_smem_get_context_bank(
+	struct msm_cvp_platform_resources *res, unsigned int flags)
+{
+	struct context_bank_info *cb = find_context_bank(res, flags);
+
+	if (!cb)
 		dprintk(CVP_ERR,
 			"%s: cb not found for flags %x, is_secure %d\n",
-			__func__, flags, is_secure);
-
-	return match;
+			__func__, flags, !!(flags & SMEM_SECURE));
+	return cb;
 }
 
 int msm_cvp_map_ipcc_regs(u32 *iova)

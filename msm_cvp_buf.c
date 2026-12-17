@@ -20,7 +20,7 @@
 #define CLEAR_USE_BITMAP(idx, inst) \
 	do { \
 		clear_bit(idx, &inst->dma_cache.usage_bitmap); \
-		dprintk(CVP_MEM, "clear %x bit %d dma_cache bitmap 0x%llx\n", \
+		dprintk(CVP_MEM, "clear %x bit %d dma_cache bitmap %#lx\n", \
 			inst->sess_id, smem->bitmap_index, \
 			inst->dma_cache.usage_bitmap); \
 	} while (0)
@@ -28,15 +28,12 @@
 #define SET_USE_BITMAP(idx, inst) \
 	do { \
 		set_bit(idx, &inst->dma_cache.usage_bitmap); \
-		dprintk(CVP_MEM, "Set %x bit %d dma_cache bitmap 0x%llx\n", \
+		dprintk(CVP_MEM, "Set %x bit %d dma_cache bitmap %#lx\n", \
 			inst->sess_id, idx, \
 			inst->dma_cache.usage_bitmap); \
 	} while (0)
 
 static void _wncc_print_cvpwnccbufs_table(struct msm_cvp_inst* inst);
-static int _wncc_unmap_metadata_bufs(struct eva_kmd_hfi_packet* in_pkt,
-	struct eva_kmd_oob_wncc* wncc_oob, struct eva_kmd_wncc_metadata** wncc_metadata);
-
 void msm_cvp_print_inst_bufs(struct msm_cvp_inst *inst, bool log);
 
 int print_smem(u32 tag, const char *str, struct msm_cvp_inst *inst,
@@ -50,7 +47,7 @@ int print_smem(u32 tag, const char *str, struct msm_cvp_inst *inst,
 		return 0;
 
 	if (!inst || !smem) {
-		dprintk(CVP_ERR, "Invalid inst 0x%llx or smem 0x%llx\n",
+		dprintk(CVP_ERR, "Invalid inst %pK or smem %pK\n",
 				inst, smem);
 		return -EINVAL;
 	}
@@ -58,16 +55,16 @@ int print_smem(u32 tag, const char *str, struct msm_cvp_inst *inst,
 	if (smem->dma_buf) {
 		i = get_pkt_index_from_type(smem->pkt_type);
 		if (i > 0)
-			strlcpy(name, cvp_hfi_defs[i].name, PKT_NAME_LEN);
+			strscpy(name, cvp_hfi_defs[i].name, PKT_NAME_LEN);
 
 		if (!atomic_read(&smem->refcount))
 			dprintk(tag,
-				" UNUSED mapping %s: 0x%llx %s size %d iova %#x idx %d pkt_type %s buf_idx %#x fd %d",
+				" UNUSED mapping %s: %pK %s size %d iova %#x idx %d pkt_type %s buf_idx %#x fd %d",
 				str, smem->dma_buf, smem->dma_buf->name,
 				smem->size, smem->device_addr, smem->bitmap_index, name, smem->buf_idx, smem->fd);
 		else
 			dprintk(tag,
-				"%s: %x : 0x%llx %s size %d flags %#x iova %#x idx %d ref %d pkt_type %s buf_idx %#x fd %d",
+				"%s: %x : %pK %s size %d flags %#x iova %#x idx %d ref %d pkt_type %s buf_idx %#x fd %d",
 				str, inst->sess_id, smem->dma_buf, smem->dma_buf->name,
 				smem->size, smem->flags, smem->device_addr,
 				smem->bitmap_index, atomic_read(&smem->refcount),
@@ -84,13 +81,13 @@ static void print_internal_buffer(u32 tag, const char *str,
 
 	if (cbuf->smem->dma_buf) {
 		dprintk(tag,
-		"%s: %x : fd %d off %d 0x%llx %s size %d iova %#x",
+		"%s: %x : fd %d off %d %pK %s size %d iova %#x",
 		str, inst->sess_id, cbuf->fd,
 		cbuf->offset, cbuf->smem->dma_buf, cbuf->smem->dma_buf->name,
 		cbuf->size, cbuf->smem->device_addr);
 	} else {
 		dprintk(tag,
-		"%s: %x : idx %2d fd %d off %d size %d iova %#x",
+		"%s: %x : fd %d off %d size %d iova %#x",
 		str, inst->sess_id, cbuf->fd,
 		cbuf->offset, cbuf->size, cbuf->smem->device_addr);
 	}
@@ -101,7 +98,7 @@ void print_cvp_buffer(u32 tag, const char *str, struct msm_cvp_inst *inst,
 {
 	if (!inst || !cbuf) {
 		dprintk(CVP_ERR,
-			"%s Invalid params inst %pK, cbuf %pK\n", inst, cbuf);
+			"%s Invalid params inst %pK, cbuf %pK\n", __func__, inst, cbuf);
 		return;
 	}
 
@@ -219,33 +216,23 @@ static bool __is_buf_valid(struct msm_cvp_inst *inst,
 	return true;
 }
 
-static struct file *msm_cvp_fget(unsigned int fd, struct task_struct *task,
-			fmode_t mask, unsigned int refs)
+static struct file *msm_cvp_fget(unsigned int fd, struct task_struct *task)
 {
-	struct files_struct *files = task->files;
-	struct file *file;
+	struct files_struct *files;
+	struct file *file = NULL;
 
-	if (!files)
-		return NULL;
-
-	rcu_read_lock();
-loop:
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0))
-	file = fcheck_files(files, fd);
-#else
-	file = files_lookup_fd_rcu(files, fd);
-#endif
-	if (file) {
-		/* File object ref couldn't be taken.
-		 * dup2() atomicity guarantee is the reason
-		 * we loop to catch the new file (or NULL pointer)
-		 */
-		if (file->f_mode & mask)
+	task_lock(task);
+	files = task->files;
+	if (files) {
+		spin_lock(&files->file_lock);
+		file = files_lookup_fd_locked(files, fd);
+		if (file && !(file->f_mode & FMODE_PATH))
+			get_file(file);
+		else
 			file = NULL;
-		else if (!get_file_rcu_many(file, refs))
-			goto loop;
+		spin_unlock(&files->file_lock);
 	}
-	rcu_read_unlock();
+	task_unlock(task);
 
 	return file;
 }
@@ -275,7 +262,7 @@ int msm_cvp_map_buf_dsp(struct msm_cvp_inst *inst, struct eva_kmd_buffer *buf)
 	if (!inst->task)
 		return -EINVAL;
 
-	file = msm_cvp_fget(buf->fd, inst->task, FMODE_PATH, 1);
+	file = msm_cvp_fget(buf->fd, inst->task);
 	if (file == NULL) {
 		dprintk(CVP_WARN, "%s fail to get file from fd\n", __func__);
 		return -EINVAL;
@@ -291,7 +278,7 @@ int msm_cvp_map_buf_dsp(struct msm_cvp_inst *inst, struct eva_kmd_buffer *buf)
 		goto exit;
 	}
 
-	dprintk(CVP_MEM, "dma_buf from internal %llu\n", dma_buf);
+	dprintk(CVP_MEM, "dma_buf from internal %pK\n", dma_buf);
 
 	cbuf = cvp_kmem_cache_zalloc(&cvp_driver->buf_cache, GFP_KERNEL);
 	if (!cbuf) {
@@ -310,7 +297,7 @@ int msm_cvp_map_buf_dsp(struct msm_cvp_inst *inst, struct eva_kmd_buffer *buf)
 	smem->pkt_type = 0;
 	smem->buf_idx = 0;
 	smem->fd = buf->fd;
-	dprintk(CVP_MEM, "%s: dma_buf = %llx\n", __func__, dma_buf);
+	dprintk(CVP_MEM, "%s: dma_buf = %pK\n", __func__, dma_buf);
 	rc = msm_cvp_map_smem(inst, smem, "map dsp");
 	if (rc) {
 		print_client_buffer(CVP_ERR, "map failed", inst, buf);
@@ -470,7 +457,7 @@ int msm_cvp_map_buf_wncc(struct msm_cvp_inst *inst,
 	smem->pkt_type = 0;
 	smem->buf_idx = 0;
 	smem->fd = buf->fd;
-	dprintk(CVP_MEM, "%s: dma_buf = %llx", __func__, dma_buf);
+	dprintk(CVP_MEM, "%s: dma_buf = %pK", __func__, dma_buf);
 	rc = msm_cvp_map_smem(inst, smem, "map wncc");
 	if (rc) {
 		dprintk(CVP_ERR, "%s: map failed", __func__);
@@ -683,7 +670,7 @@ static void _wncc_print_cvpwnccbufs_table(struct msm_cvp_inst* inst)
 		return;
 	}
 
-	dprintk(CVP_DBG, "%s: wncc buffer table:");
+	dprintk(CVP_DBG, "%s: wncc buffer table:", __func__);
 	for (i = 0; i < EVA_KMD_WNCC_MAX_SRC_BUFS &&
 		entries < inst->cvpwnccbufs_num; i++) {
 		if (inst->cvpwnccbufs_table[i].iova != 0) {
@@ -834,136 +821,92 @@ static int _wncc_copy_oob_from_user(struct eva_kmd_hfi_packet* in_pkt,
 	return rc;
 }
 
-static int _wncc_map_metadata_bufs(struct eva_kmd_hfi_packet* in_pkt,
-	struct eva_kmd_oob_wncc* wncc_oob, struct eva_kmd_wncc_metadata** wncc_metadata)
+struct cvp_wncc_mapping {
+	struct dma_buf *dmabuf;
+	struct iosys_map map;
+};
+
+static int wncc_unmap_metadata(struct cvp_wncc_mapping *mappings, u32 count)
 {
-	int rc = 0, i;
-	struct cvp_buf_type* wncc_metadata_bufs;
-	struct dma_buf* dmabuf;
-	struct dma_buf_map map;
-	__u32 num_layers;
+	int rc = 0;
+	u32 i;
 
-	if (!in_pkt || !wncc_metadata || !wncc_oob) {
-		dprintk(CVP_ERR, "%s: invalid params", __func__);
-		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		struct cvp_wncc_mapping *mapping = &mappings[i];
+		int ret;
+
+		if (!mapping->dmabuf)
+			continue;
+
+		dma_buf_vunmap_unlocked(mapping->dmabuf, &mapping->map);
+		ret = dma_buf_end_cpu_access(mapping->dmabuf, DMA_TO_DEVICE);
+		dma_buf_put(mapping->dmabuf);
+		if (!rc)
+			rc = ret;
 	}
-
-	num_layers = wncc_oob->num_layers;
-	if (num_layers < 1 || num_layers > EVA_KMD_WNCC_MAX_LAYERS) {
-		dprintk(CVP_ERR, "%s: invalid wncc num layers", __func__);
-		return -EINVAL;
-	}
-
-	wncc_metadata_bufs = (struct cvp_buf_type*)
-		&in_pkt->pkt_data[EVA_KMD_WNCC_HFI_METADATA_BUFS_OFFSET];
-	for (i = 0; i < num_layers; i++) {
-		dmabuf = dma_buf_get(wncc_metadata_bufs[i].fd);
-		if (IS_ERR(dmabuf)) {
-			rc = PTR_ERR(dmabuf);
-			dprintk(CVP_ERR,
-				"%s: dma_buf_get() failed for "
-				"wncc_metadata_bufs[%d], rc %d",
-				__func__, i, rc);
-			break;
-		}
-
-		if (dmabuf->size < wncc_oob->layers[i].num_addrs *
-			sizeof(struct eva_kmd_wncc_metadata)) {
-			dprintk(CVP_ERR,
-				"%s: wncc_metadata_bufs[%d] size insufficient for num addrs in oob",
-				__func__, i);
-			dma_buf_put(dmabuf);
-			rc = -EINVAL;
-			break;
-		}
-
-		rc = dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE);
-		if (rc) {
-			dprintk(CVP_ERR,
-				"%s: dma_buf_begin_cpu_access() failed "
-				"for wncc_metadata_bufs[%d], rc %d",
-				__func__, i, rc);
-			dma_buf_put(dmabuf);
-			break;
-		}
-
-		rc = dma_buf_vmap(dmabuf, &map);
-		if (rc) {
-			dprintk(CVP_ERR,
-				"%s: dma_buf_vmap() failed for "
-				"wncc_metadata_bufs[%d]",
-				__func__, i);
-			dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
-			dma_buf_put(dmabuf);
-			break;
-		}
-		dprintk(CVP_DBG,
-			"%s: wncc_metadata_bufs[%d] map.is_iomem is %d",
-			__func__, i, map.is_iomem);
-		wncc_metadata[i] = (struct eva_kmd_wncc_metadata*)map.vaddr;
-
-		dma_buf_put(dmabuf);
-	}
-
-	if (rc)
-		_wncc_unmap_metadata_bufs(in_pkt, wncc_oob, wncc_metadata);
 
 	return rc;
 }
 
-static int _wncc_unmap_metadata_bufs(struct eva_kmd_hfi_packet* in_pkt,
-	struct eva_kmd_oob_wncc* wncc_oob, struct eva_kmd_wncc_metadata** wncc_metadata)
+static int wncc_map_metadata(struct eva_kmd_hfi_packet *in_pkt,
+		struct eva_kmd_oob_wncc *wncc_oob,
+		struct cvp_wncc_mapping *mappings,
+		struct eva_kmd_wncc_metadata **metadata)
 {
-	int rc = 0, i;
-	struct cvp_buf_type* wncc_metadata_bufs;
-	struct dma_buf* dmabuf;
-	struct dma_buf_map map;
-	__u32 num_layers;
+	struct cvp_buf_type *metadata_bufs;
+	u32 i;
+	int rc;
 
-	if (!in_pkt || !wncc_metadata || !wncc_oob) {
-		dprintk(CVP_ERR, "%s: invalid params", __func__);
+	if (!wncc_oob->num_layers ||
+	    wncc_oob->num_layers > EVA_KMD_WNCC_MAX_LAYERS)
 		return -EINVAL;
-	}
 
-	num_layers = wncc_oob->num_layers;
-	if (num_layers < 1 || num_layers > EVA_KMD_WNCC_MAX_LAYERS) {
-		dprintk(CVP_ERR, "%s: invalid wncc num layers", __func__);
-		return -EINVAL;
-	}
-
-	wncc_metadata_bufs = (struct cvp_buf_type*)
+	metadata_bufs = (struct cvp_buf_type *)
 		&in_pkt->pkt_data[EVA_KMD_WNCC_HFI_METADATA_BUFS_OFFSET];
-	for (i = 0; i < num_layers; i++) {
-		if (!wncc_metadata[i]) {
-			continue;
-		}
+	for (i = 0; i < wncc_oob->num_layers; i++) {
+		struct cvp_wncc_mapping *mapping = &mappings[i];
+		struct dma_buf *dmabuf;
 
-		dmabuf = dma_buf_get(wncc_metadata_bufs[i].fd);
+		dmabuf = dma_buf_get(metadata_bufs[i].fd);
 		if (IS_ERR(dmabuf)) {
-			rc = -PTR_ERR(dmabuf);
-			dprintk(CVP_ERR,
-				"%s: dma_buf_get() failed for "
-				"wncc_metadata_bufs[%d], rc %d",
-				__func__, i, rc);
-			break;
+			rc = PTR_ERR(dmabuf);
+			goto unwind;
 		}
 
-		dma_buf_map_set_vaddr(&map, wncc_metadata[i]);
-		dma_buf_vunmap(dmabuf, &map);
-		wncc_metadata[i] = NULL;
+		if (dmabuf->size / sizeof(**metadata) <
+		    wncc_oob->layers[i].num_addrs) {
+			rc = -EINVAL;
+			goto put_buf;
+		}
 
-		rc = dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
+		rc = dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE);
+		if (rc)
+			goto put_buf;
+
+		rc = dma_buf_vmap_unlocked(dmabuf, &mapping->map);
+		if (rc)
+			goto end_access;
+
+		if (mapping->map.is_iomem || iosys_map_is_null(&mapping->map)) {
+			dma_buf_vunmap_unlocked(dmabuf, &mapping->map);
+			rc = -EOPNOTSUPP;
+			goto end_access;
+		}
+
+		mapping->dmabuf = dmabuf;
+		metadata[i] = mapping->map.vaddr;
+		continue;
+
+end_access:
+		dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
+put_buf:
 		dma_buf_put(dmabuf);
-		if (rc) {
-			dprintk(CVP_ERR,
-				"%s: dma_buf_end_cpu_access() failed "
-				"for wncc_metadata_bufs[%d], rc %d",
-				__func__, i, rc);
-			break;
-		}
+unwind:
+		wncc_unmap_metadata(mappings, i);
+		return rc;
 	}
 
-	return rc;
+	return 0;
 }
 
 static int msm_cvp_proc_oob_wncc(struct msm_cvp_inst* inst,
@@ -971,7 +914,9 @@ static int msm_cvp_proc_oob_wncc(struct msm_cvp_inst* inst,
 {
 	int rc = 0;
 	struct eva_kmd_oob_wncc* wncc_oob;
-	struct eva_kmd_wncc_metadata* wncc_metadata[EVA_KMD_WNCC_MAX_LAYERS];
+	struct cvp_wncc_mapping mappings[EVA_KMD_WNCC_MAX_LAYERS] = {};
+	struct eva_kmd_wncc_metadata *wncc_metadata[EVA_KMD_WNCC_MAX_LAYERS];
+	int unmap_rc;
 	unsigned int i, j;
 	bool empty = false;
 	u32 buf_id, buf_idx, buf_offset, iova;
@@ -991,8 +936,7 @@ static int msm_cvp_proc_oob_wncc(struct msm_cvp_inst* inst,
 		goto exit;
 	}
 
-	memset(wncc_metadata, 0, sizeof(*wncc_metadata) * EVA_KMD_WNCC_MAX_LAYERS);
-	rc = _wncc_map_metadata_bufs(in_pkt, wncc_oob, wncc_metadata);
+	rc = wncc_map_metadata(in_pkt, wncc_oob, mappings, wncc_metadata);
 	if (rc) {
 		dprintk(CVP_ERR, "%s: failed to map wncc metadata bufs",
 			__func__);
@@ -1060,10 +1004,9 @@ static int msm_cvp_proc_oob_wncc(struct msm_cvp_inst* inst,
 		_wncc_print_metadata_buf(wncc_oob->num_layers,
 			wncc_oob->layers[0].num_addrs, wncc_metadata);
 
-	if (_wncc_unmap_metadata_bufs(in_pkt, wncc_oob, wncc_metadata)) {
-		dprintk(CVP_ERR, "%s: failed to unmap wncc metadata bufs",
-			__func__);
-	}
+	unmap_rc = wncc_unmap_metadata(mappings, wncc_oob->num_layers);
+	if (!rc)
+		rc = unmap_rc;
 
 exit:
 	kfree(wncc_oob);
@@ -1118,7 +1061,7 @@ void msm_cvp_cache_operations(struct msm_cvp_smem *smem, u32 type,
 	}
 
 	dprintk(CVP_MEM,
-		"%s: cache operation enabled for dma_buf: %llx, cache_op: %d, offset: %d, size: %d\n",
+		"%s: cache operation enabled for dma_buf: %pK, cache_op: %d, offset: %d, size: %d\n",
 		__func__, smem->dma_buf, cache_op, offset, size);
 	msm_cvp_smem_cache_operations(smem->dma_buf, cache_op, offset, size);
 }
@@ -1218,7 +1161,7 @@ static int msm_cvp_session_add_smem(struct msm_cvp_inst *inst,
 			dprintk(CVP_WARN,
 				"%s: reached limit, fallback to buf mapping list\n", __func__);
 			dprintk(CVP_WARN,
-				"%s: fd %d, dma_buf %#llx, smem->refcount %d\n",
+				"%s: fd %d, dma_buf %pK, smem->refcount %d\n",
 				__func__, smem->fd, smem->dma_buf, atomic_read(&smem->refcount));
 			mutex_unlock(&inst->dma_cache.lock);
 			return -ENOMEM;
@@ -1228,7 +1171,7 @@ static int msm_cvp_session_add_smem(struct msm_cvp_inst *inst,
 	atomic_inc(&smem->refcount);
 	mutex_unlock(&inst->dma_cache.lock);
 	dprintk(CVP_MEM, "%s: Added entry %d into cache\n", __func__, i);
-	dprintk(CVP_MEM, "%s: fd %d, dma_buf %#llx, smem->refcount %d\n",
+	dprintk(CVP_MEM, "%s: fd %d, dma_buf %pK, smem->refcount %d\n",
 		__func__, smem->fd, smem->dma_buf, atomic_read(&smem->refcount));
 
 	return 0;
@@ -1293,7 +1236,7 @@ static struct msm_cvp_smem *msm_cvp_session_get_smem(struct msm_cvp_inst *inst,
 			goto exit;
 		if (!IS_CVP_BUF_VALID(buf, smem)) {
 			dprintk(CVP_ERR,
-				"%s: invalid buf %d %d fd %d dma 0x%llx %s %d type %#x\n",
+				"%s: invalid buf %d %d fd %d dma %pK %s %zu type %#x\n",
 				__func__, buf->offset, buf->size, buf->fd,
 				dma_buf, dma_buf->name, dma_buf->size, pkt_type);
 			goto exit2;
@@ -1355,7 +1298,7 @@ static int msm_cvp_unmap_user_persist_buf(struct msm_cvp_inst *inst,
 			if (atomic_dec_and_test(&smem->refcount)) {
 				*iova = smem->device_addr;
 				dprintk(CVP_MEM,
-					"Unmap persist fd %d, dma_buf %#llx iova %#x\n",
+					"Unmap persist fd %d, dma_buf %pK iova %#x\n",
 					pbuf->fd, smem->dma_buf, *iova);
 				list_del(&pbuf->list);
 
@@ -1382,7 +1325,7 @@ static int msm_cvp_unmap_user_persist_buf(struct msm_cvp_inst *inst,
 				return 0;
 			}
 			dprintk(CVP_INFO, "%s - pbuf in use, smem refcount: %d",
-					__func__, pbuf->smem->refcount);
+					__func__, atomic_read(&pbuf->smem->refcount));
 			mutex_unlock(&inst->dma_cache.lock);
 			mutex_unlock(&inst->persistbufs.lock);
 			dma_buf_put(dma_buf);
@@ -1427,7 +1370,7 @@ static u32 msm_cvp_map_user_persist_buf(struct msm_cvp_inst *inst,
 			atomic_inc(&pbuf->smem->refcount);
 			dma_buf_put(dma_buf);
 			dprintk(CVP_MEM,
-				"map persist Reuse fd %d, dma_buf %#llx\n",
+				"map persist Reuse fd %d, dma_buf %pK\n",
 				pbuf->fd, pbuf->smem->dma_buf);
 			return iova;
 		}
@@ -1506,6 +1449,7 @@ static u32 msm_cvp_map_frame_buf(struct msm_cvp_inst *inst,
 	frame->bufs[nr].smem = smem;
 	frame->bufs[nr].size = buf->size;
 	frame->bufs[nr].offset = buf->offset;
+	frame->bufs[nr].index = buf_idx;
 
 	print_internal_buffer(CVP_MEM, "map cpu", inst, &frame->bufs[nr]);
 
@@ -1528,6 +1472,19 @@ static void msm_cvp_unmap_frame_buf(struct msm_cvp_inst *inst,
 	struct cvp_internal_buf *buf;
 
 	type = EVA_KMD_BUFTYPE_OUTPUT;
+	if (inst && inst->core) {
+		struct context_bank_info *cb;
+		bool has_sec_nonpixel = false;
+
+		list_for_each_entry(cb, &inst->core->resources.context_banks, list) {
+			if (cb->is_secure && (cb->buffer_type & SMEM_NON_PIXEL)) {
+				has_sec_nonpixel = true;
+				break;
+			}
+		}
+		if (!has_sec_nonpixel)
+			type = EVA_KMD_BUFTYPE_INPUT | EVA_KMD_BUFTYPE_OUTPUT;
+	}
 
 	for (i = 0; i < frame->nr; ++i) {
 		buf = &frame->bufs[i];
@@ -1935,10 +1892,8 @@ struct cvp_internal_buf *cvp_allocate_arp_bufs(struct msm_cvp_inst *inst,
 	if (!buffer_size)
 		return NULL;
 
-	/* PERSIST buffer requires secure mapping
-	 * Disable and wait for hyp_assign available
-	 */
-	 smem_flags |= SMEM_SECURE | SMEM_NON_PIXEL;
+	/* PERSIST buffer requires secure mapping (cvp_sec_nonpixel SID 0x1924) */
+	smem_flags |= SMEM_SECURE | SMEM_NON_PIXEL;
 
 	buf = cvp_kmem_cache_zalloc(&cvp_driver->buf_cache, GFP_KERNEL);
 	if (!buf) {
@@ -1973,8 +1928,10 @@ struct cvp_internal_buf *cvp_allocate_arp_bufs(struct msm_cvp_inst *inst,
 	return buf;
 
 err_no_mem:
-	cvp_kmem_cache_free(&cvp_driver->buf_cache, buf);
+	cvp_kmem_cache_free(&cvp_driver->smem_cache, buf->smem);
 fail_kzalloc:
+	if (buf)
+		cvp_kmem_cache_free(&cvp_driver->buf_cache, buf);
 	return NULL;
 }
 
@@ -2005,7 +1962,25 @@ int cvp_release_arp_buffers(struct msm_cvp_inst *inst)
 
 	dprintk(CVP_MEM, "release persist buffer!\n");
 
+	{
+		struct context_bank_info *cb;
+		bool has_sec_nonpixel = false;
+
+		list_for_each_entry(cb, &core->resources.context_banks, list) {
+			if (cb->is_secure && (cb->buffer_type & SMEM_NON_PIXEL)) {
+				has_sec_nonpixel = true;
+				break;
+			}
+		}
+		if (!has_sec_nonpixel)
+			return 0;
+	}
+
 	mutex_lock(&inst->persistbufs.lock);
+	if (list_empty(&inst->persistbufs.list)) {
+		mutex_unlock(&inst->persistbufs.lock);
+		return 0;
+	}
 	/* Workaround for FW: release buffer means release all */
 	if (inst->state <= MSM_CVP_CLOSE_DONE) {
 		rc = call_hfi_op(hdev, session_release_buffers,

@@ -25,7 +25,7 @@ static void handle_session_error(enum hal_command_response cmd, void *data);
 
 static void msm_cvp_comm_generate_session_error(struct msm_cvp_inst *inst)
 {
-	dprintk(CVP_WARN, "%s function is deprecated\n");
+	dprintk(CVP_WARN, "%s function is deprecated\n", __func__);
 }
 
 static void dump_hfi_queue(struct iris_hfi_device *device)
@@ -329,7 +329,7 @@ static void handle_sys_release_res_done(
 			SYS_MSG_INDEX(HAL_SYS_RELEASE_RESOURCE_DONE)]);
 }
 
-void change_cvp_inst_state(struct msm_cvp_inst *inst, enum instance_state state)
+static void change_cvp_inst_state(struct msm_cvp_inst *inst, enum instance_state state)
 {
 	if (!inst) {
 		dprintk(CVP_ERR, "Invalid parameter %s\n", __func__);
@@ -1215,23 +1215,28 @@ int msm_cvp_comm_try_state(struct msm_cvp_inst *inst, int state)
 		rc = msm_comm_init_core(inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	case MSM_CVP_CORE_INIT_DONE:
 		rc = msm_comm_init_core_done(inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	case MSM_CVP_OPEN:
 		rc = msm_comm_session_init(flipped_state, inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	case MSM_CVP_OPEN_DONE:
 		rc = msm_comm_session_init_done(flipped_state, inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	case MSM_CVP_CLOSE:
 		dprintk(CVP_INFO, "to CVP_CLOSE state\n");
 		rc = msm_comm_session_close(flipped_state, inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	case MSM_CVP_CLOSE_DONE:
 		dprintk(CVP_INFO, "to CVP_CLOSE_DONE state\n");
 		rc = wait_for_state(inst, flipped_state, MSM_CVP_CLOSE_DONE,
@@ -1239,12 +1244,14 @@ int msm_cvp_comm_try_state(struct msm_cvp_inst *inst, int state)
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
 		msm_cvp_comm_session_clean(inst);
+		fallthrough;
 	case MSM_CVP_CORE_UNINIT:
 	case MSM_CVP_CORE_INVALID:
 		dprintk(CVP_INFO, "Sending core uninit\n");
 		rc = msm_cvp_deinit_core(inst);
 		if (rc || state <= get_flipped_state(inst->state, state))
 			break;
+		fallthrough;
 	default:
 		dprintk(CVP_ERR, "State not recognized\n");
 		rc = -EINVAL;
@@ -1329,7 +1336,7 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 			if (!s)
 				return;
 			dprintk(CVP_WARN,
-				"Session to abort: inst %#x ref %x\n",
+				"Session to abort: inst %pK ref %x\n",
 				inst, kref_read(&inst->kref));
 			call_hfi_op(hdev, flush_debug_queue,
 				hdev->hfi_device_data);
@@ -1438,39 +1445,12 @@ int msm_cvp_comm_kill_session(struct msm_cvp_inst *inst)
 
 void msm_cvp_fw_unload_handler(struct work_struct *work)
 {
-	struct msm_cvp_core *core = NULL;
-	struct cvp_hfi_device *hdev = NULL;
-	int rc = 0;
-
-	core = container_of(work, struct msm_cvp_core, fw_unload_work.work);
-	if (!core || !core->device) {
-		dprintk(CVP_ERR, "%s - invalid work or core handle\n",
-				__func__);
-		return;
-	}
-
-	hdev = core->device;
-
-	mutex_lock(&core->lock);
-	if (list_empty(&core->instances) &&
-		core->state != CVP_CORE_UNINIT) {
-		if (core->state > CVP_CORE_INIT) {
-			dprintk(CVP_CORE, "Calling cvp_hal_core_release\n");
-			rc = call_hfi_op(hdev, core_release,
-					hdev->hfi_device_data);
-			if (rc) {
-				dprintk(CVP_ERR,
-					"Failed to release core, id = %d\n",
-					core->id);
-				mutex_unlock(&core->lock);
-				return;
-			}
-		}
-		core->state = CVP_CORE_UNINIT;
-		kfree(core->capabilities);
-		core->capabilities = NULL;
-	}
-	mutex_unlock(&core->lock);
+	/*
+	 * On SM8550 + 6.18, qcom_scm_pas_shutdown(PAS_ID_CVP) during idle
+	 * fw_unload races TZ XPU clamp against CVP wrapper/GDSC teardown
+	 * (matching msm_vidc_kalama FW_UNLOAD = 0). Keep evass.mbn resident.
+	 */
+	(void)work;
 }
 
 static int set_internal_buf_on_fw(struct msm_cvp_inst *inst,
@@ -1511,6 +1491,20 @@ int cvp_comm_set_arp_buffers(struct msm_cvp_inst *inst)
 	if (!inst || !inst->core || !inst->core->device) {
 		dprintk(CVP_ERR, "%s invalid parameters\n", __func__);
 		return -EINVAL;
+	}
+
+	/*
+	 * EVA firmware accesses ARP concurrency buffers exclusively via TZ
+	 * secure SID 0x1924 (cvp_sec_nonpixel, VMID_CP_NON_PIXEL). When
+	 * cvp_sec_nonpixel is disabled on mainline 6.18 arm-smmu, skip
+	 * HFI_CMD_SESSION_CVP_SET_BUFFERS per Qualcomm bring-up note in
+	 * cvp_allocate_arp_bufs().
+	 */
+	if (!msm_cvp_has_secure_nonpixel_bank(&inst->core->resources)) {
+		dprintk(CVP_SESS,
+			"%s: cvp_sec_nonpixel disabled, skipping ARP buffer\n",
+			__func__);
+		return 0;
 	}
 
 	buf = cvp_allocate_arp_bufs(inst, ARP_BUF_SIZE);

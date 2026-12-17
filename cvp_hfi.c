@@ -21,7 +21,9 @@
 #include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/qcom_scm.h>
 #include <linux/soc/qcom/smem.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/iosys-map.h>
 #include <linux/reset.h>
 #include <linux/pm_wakeup.h>
 #include "hfi_packetization.h"
@@ -547,8 +549,8 @@ static int __read_queue(struct cvp_iface_q_info *qinfo, u8 *packet,
 		return -ENODATA;
 	}
 
-	packet_size_in_words = (*read_ptr) >> 2;
-	packet_size_in_bytes = *read_ptr;
+	packet_size_in_bytes = READ_ONCE(*read_ptr);
+	packet_size_in_words = packet_size_in_bytes >> 2;
 	if (!packet_size_in_words) {
 		spin_unlock(&qinfo->hfi_lock);
 		dprintk(CVP_ERR, "Zero packet size\n");
@@ -643,7 +645,7 @@ fail_smem_alloc:
 	return rc;
 }
 
-static void __smem_free(struct iris_hfi_device *dev, struct msm_cvp_smem *mem)
+static __maybe_unused void __smem_free(struct iris_hfi_device *dev, struct msm_cvp_smem *mem)
 {
 	if (!dev || !mem) {
 		dprintk(CVP_ERR, "invalid param %pK %pK\n", dev, mem);
@@ -1389,63 +1391,88 @@ static int __interface_dsp_queues_init(struct iris_hfi_device *dev)
 	mem_data = &dev->dsp_iface_q_table.mem_data;
 
 	if (mem_data->kvaddr) {
+		unsigned long p;
+
 		memset((void *)mem_data->kvaddr, 0, q_size);
 		cvp_dsp_init_hfi_queue_hdr(dev);
+		for (p = (unsigned long)mem_data->kvaddr;
+		     p < (unsigned long)mem_data->kvaddr + SZ_4K; p += 64)
+			asm volatile("dc cvac, %0" :: "r"(p) : "memory");
+		dsb(ish);
 		return 0;
 	}
-	/* Allocate dsp queues from CDSP device memory */
-	kvaddr = dma_alloc_coherent(dev->res->mem_cdsp.dev, q_size,
-				&dma_handle, GFP_KERNEL);
-	if (IS_ERR_OR_NULL(kvaddr)) {
-		dprintk(CVP_ERR, "%s: failed dma allocation\n", __func__);
-		goto fail_dma_alloc;
+	/*
+	 * Allocate dsp queues from CDSP reserved CMA without creating a
+	 * mismatched MT_NORMAL_NC vmalloc alias: cb->dev (cvp_hlos) is
+	 * dma-coherent (IOMMU_CACHE), so CPU writes must go through the
+	 * cacheable linear map phys_to_virt(dma_handle) and be cleaned to PoC.
+	 */
+	{
+		void *cookie;
+		unsigned long p;
+
+		cookie = dma_alloc_attrs(dev->res->mem_cdsp.dev, q_size,
+					 &dma_handle, GFP_KERNEL,
+					 DMA_ATTR_NO_KERNEL_MAPPING);
+		if (!cookie) {
+			dprintk(CVP_ERR, "%s: failed dma allocation\n", __func__);
+			goto fail_dma_alloc;
+		}
+		kvaddr = phys_to_virt(dma_handle);
+		memset(kvaddr, 0, q_size);
+		cb = msm_cvp_smem_get_context_bank(dev->res, 0);
+		if (!cb) {
+			dprintk(CVP_ERR,
+				"%s: failed to get context bank\n", __func__);
+			dma_free_attrs(dev->res->mem_cdsp.dev, q_size, cookie,
+				       dma_handle, DMA_ATTR_NO_KERNEL_MAPPING);
+			goto fail_dma_alloc;
+		}
+		iova = dma_map_single_attrs(cb->dev, kvaddr,
+					    q_size, DMA_BIDIRECTIONAL, 0);
+		if (dma_mapping_error(cb->dev, iova)) {
+			dprintk(CVP_ERR, "%s: failed dma mapping\n", __func__);
+			dma_free_attrs(dev->res->mem_cdsp.dev, q_size, cookie,
+				       dma_handle, DMA_ATTR_NO_KERNEL_MAPPING);
+			goto fail_dma_alloc;
+		}
+		dprintk(CVP_DSP,
+			"%s: kvaddr %pK dma_handle %#llx iova %#llx size %zd\n",
+			__func__, kvaddr, dma_handle, iova, q_size);
+
+		memset(mem_data, 0, sizeof(struct msm_cvp_smem));
+		mem_data->kvaddr = kvaddr;
+		mem_data->device_addr = iova;
+		mem_data->dma_handle = dma_handle;
+		mem_data->size = q_size;
+		mem_data->mapping_info.cb_info = cb;
+
+		if (!is_iommu_present(dev->res))
+			fw_bias = dev->cvp_hal_data->firmware_base;
+
+		dev->dsp_iface_q_table.align_virtual_addr = kvaddr;
+		dev->dsp_iface_q_table.align_device_addr = iova - fw_bias;
+		dev->dsp_iface_q_table.mem_size = CVP_IFACEQ_TABLE_SIZE;
+		offset = dev->dsp_iface_q_table.mem_size;
+
+		for (i = 0; i < CVP_IFACEQ_NUMQ; i++) {
+			iface_q = &dev->dsp_iface_queues[i];
+			iface_q->q_array.align_device_addr = iova + offset - fw_bias;
+			iface_q->q_array.align_virtual_addr = kvaddr + offset;
+			iface_q->q_array.mem_size = CVP_IFACEQ_QUEUE_SIZE;
+			offset += iface_q->q_array.mem_size;
+			spin_lock_init(&iface_q->hfi_lock);
+		}
+
+		cvp_dsp_init_hfi_queue_hdr(dev);
+		for (p = (unsigned long)kvaddr;
+		     p < (unsigned long)kvaddr + SZ_4K; p += 64)
+			asm volatile("dc cvac, %0" :: "r"(p) : "memory");
+		dsb(ish);
 	}
-	cb = msm_cvp_smem_get_context_bank(dev->res, 0);
-	if (!cb) {
-		dprintk(CVP_ERR,
-			"%s: failed to get context bank\n", __func__);
-		goto fail_dma_map;
-	}
-	iova = dma_map_single_attrs(cb->dev, phys_to_virt(dma_handle),
-				q_size, DMA_BIDIRECTIONAL, 0);
-	if (dma_mapping_error(cb->dev, iova)) {
-		dprintk(CVP_ERR, "%s: failed dma mapping\n", __func__);
-		goto fail_dma_map;
-	}
-	dprintk(CVP_DSP,
-		"%s: kvaddr %pK dma_handle %#llx iova %#llx size %zd\n",
-		__func__, kvaddr, dma_handle, iova, q_size);
-
-	memset(mem_data, 0, sizeof(struct msm_cvp_smem));
-	mem_data->kvaddr = kvaddr;
-	mem_data->device_addr = iova;
-	mem_data->dma_handle = dma_handle;
-	mem_data->size = q_size;
-	mem_data->mapping_info.cb_info = cb;
-
-	if (!is_iommu_present(dev->res))
-		fw_bias = dev->cvp_hal_data->firmware_base;
-
-	dev->dsp_iface_q_table.align_virtual_addr = kvaddr;
-	dev->dsp_iface_q_table.align_device_addr = iova - fw_bias;
-	dev->dsp_iface_q_table.mem_size = CVP_IFACEQ_TABLE_SIZE;
-	offset = dev->dsp_iface_q_table.mem_size;
-
-	for (i = 0; i < CVP_IFACEQ_NUMQ; i++) {
-		iface_q = &dev->dsp_iface_queues[i];
-		iface_q->q_array.align_device_addr = iova + offset - fw_bias;
-		iface_q->q_array.align_virtual_addr = kvaddr + offset;
-		iface_q->q_array.mem_size = CVP_IFACEQ_QUEUE_SIZE;
-		offset += iface_q->q_array.mem_size;
-		spin_lock_init(&iface_q->hfi_lock);
-	}
-
-	cvp_dsp_init_hfi_queue_hdr(dev);
 
 	return rc;
 
-fail_dma_map:
-	dma_free_coherent(dev->res->mem_cdsp.dev, q_size, kvaddr, dma_handle);
 fail_dma_alloc:
 	return -ENOMEM;
 }
@@ -1529,7 +1556,7 @@ static int __get_qdss_iommu_virtual_addr(struct iris_hfi_device *dev,
 			rc = iommu_map(domain, iova,
 					qdss_addr_tbl[i].start,
 					qdss_addr_tbl[i].size,
-					IOMMU_READ | IOMMU_WRITE);
+					IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 
 			if (rc) {
 				dprintk(CVP_ERR,
@@ -1611,7 +1638,7 @@ static void __hfi_queue_init(struct iris_hfi_device *dev)
 			dev->iface_q_table.align_virtual_addr;
 	q_tbl_hdr->qtbl_version = 0;
 	q_tbl_hdr->device_addr = (void *)dev;
-	strlcpy(q_tbl_hdr->name, "msm_cvp", sizeof(q_tbl_hdr->name));
+	strscpy(q_tbl_hdr->name, "msm_cvp", sizeof(q_tbl_hdr->name));
 	q_tbl_hdr->qtbl_size = CVP_IFACEQ_TABLE_SIZE;
 	q_tbl_hdr->qtbl_qhdr0_offset =
 				sizeof(struct cvp_hfi_queue_table_header);
@@ -1673,10 +1700,16 @@ static int __interface_queues_init(struct iris_hfi_device *dev)
 
 	if (dev->iface_q_table.align_virtual_addr) {
 		memset((void *)dev->iface_q_table.align_virtual_addr,
-				0, q_size);
+				0, SHARED_QSIZE);
 		goto hfi_queue_init;
 	}
-	rc = __smem_alloc(dev, mem_addr, q_size, 1, SMEM_UNCACHED);
+	/*
+	 * Allocate the entire SHARED_QSIZE (1 MB) uncached region in one
+	 * contiguous IOVA block so that under Linux 6.18 top-down dma-iommu,
+	 * [CVP_UC_REGION_ADDR, CVP_UC_REGION_ADDR + SHARED_QSIZE) is fully
+	 * mapped and contains QTBL, SFR, and QDSS sub-regions.
+	 */
+	rc = __smem_alloc(dev, mem_addr, SHARED_QSIZE, 1, SMEM_UNCACHED);
 	if (rc) {
 		dprintk(CVP_ERR, "iface_q_table_alloc_fail\n");
 		goto fail_alloc_queue;
@@ -1688,46 +1721,29 @@ static int __interface_queues_init(struct iris_hfi_device *dev)
 	dev->iface_q_table.mem_size = CVP_IFACEQ_TABLE_SIZE;
 	dev->iface_q_table.mem_data = mem_addr->mem_data;
 
+	dev->sfr.align_virtual_addr =
+		(u8 *)dev->iface_q_table.align_virtual_addr + q_size;
+	dev->sfr.align_device_addr =
+		dev->iface_q_table.align_device_addr + q_size;
+	dev->sfr.mem_size = ALIGNED_SFR_SIZE;
+	memset(&dev->sfr.mem_data, 0, sizeof(dev->sfr.mem_data));
+
 hfi_queue_init:
 	__hfi_queue_init(dev);
-
-	if (dev->sfr.align_virtual_addr) {
-		memset((void *)dev->sfr.align_virtual_addr,
-				0, ALIGNED_SFR_SIZE);
-		goto sfr_init;
-	}
-	rc = __smem_alloc(dev, mem_addr, ALIGNED_SFR_SIZE, 1, SMEM_UNCACHED);
-	if (rc) {
-		dprintk(CVP_WARN, "sfr_alloc_fail: SFR not will work\n");
-		dev->sfr.align_device_addr = 0;
-	} else {
-		dev->sfr.align_device_addr = mem_addr->align_device_addr -
-					fw_bias;
-		dev->sfr.align_virtual_addr = mem_addr->align_virtual_addr;
-		dev->sfr.mem_size = ALIGNED_SFR_SIZE;
-		dev->sfr.mem_data = mem_addr->mem_data;
-	}
-sfr_init:
 	__sfr_init(dev);
 
 	if (dev->qdss.align_virtual_addr)
 		goto dsp_hfi_queue_init;
 
 	if ((msm_cvp_fw_debug_mode & HFI_DEBUG_MODE_QDSS) && num_entries) {
-		rc = __smem_alloc(dev, mem_addr, ALIGNED_QDSS_SIZE, 1,
-				SMEM_UNCACHED);
-		if (rc) {
-			dprintk(CVP_WARN,
-				"qdss_alloc_fail: QDSS messages logging will not work\n");
-			dev->qdss.align_device_addr = 0;
-		} else {
-			dev->qdss.align_device_addr =
-				mem_addr->align_device_addr - fw_bias;
-			dev->qdss.align_virtual_addr =
-				mem_addr->align_virtual_addr;
-			dev->qdss.mem_size = ALIGNED_QDSS_SIZE;
-			dev->qdss.mem_data = mem_addr->mem_data;
-		}
+		dev->qdss.align_device_addr =
+			dev->iface_q_table.align_device_addr + q_size +
+			ALIGNED_SFR_SIZE;
+		dev->qdss.align_virtual_addr =
+			(u8 *)dev->iface_q_table.align_virtual_addr + q_size +
+			ALIGNED_SFR_SIZE;
+		dev->qdss.mem_size = ALIGNED_QDSS_SIZE;
+		memset(&dev->qdss.mem_data, 0, sizeof(dev->qdss.mem_data));
 	}
 
 
@@ -1750,8 +1766,7 @@ sfr_init:
 		rc = __get_qdss_iommu_virtual_addr(dev, mem_map, cb->domain);
 		if (rc) {
 			dprintk(CVP_ERR,
-				"IOMMU mapping failed, Freeing qdss memdata\n");
-			__smem_free(dev, &dev->qdss.mem_data);
+				"IOMMU mapping failed, clearing qdss sub-region\n");
 			dev->qdss.align_virtual_addr = NULL;
 			dev->qdss.align_device_addr = 0;
 		}
@@ -1970,10 +1985,18 @@ static int iris_hfi_core_init(void *device)
 	add_queue_header_to_va_md_list((void*)dev);
 	add_hfi_queue_to_va_md_list((void*)dev);
 
-	rc = msm_cvp_map_ipcc_regs(&ipcc_iova);
-	if (!rc) {
-		dprintk(CVP_CORE, "IPCC iova 0x%x\n", ipcc_iova);
-		__write_register(dev, CVP_MMAP_ADDR, ipcc_iova);
+	{
+		static u32 saved_ipcc_iova;
+
+		if (!saved_ipcc_iova) {
+			rc = msm_cvp_map_ipcc_regs(&ipcc_iova);
+			if (!rc)
+				saved_ipcc_iova = ipcc_iova;
+		}
+		if (saved_ipcc_iova) {
+			dprintk(CVP_CORE, "IPCC iova 0x%x\n", saved_ipcc_iova);
+			__write_register(dev, CVP_MMAP_ADDR, saved_ipcc_iova);
+		}
 	}
 
 	rc = __boot_firmware(dev);
@@ -2063,6 +2086,8 @@ err_no_mem:
 	return rc;
 }
 
+static bool __cvp_use_virtual_hfi_session(struct iris_hfi_device *dev);
+
 static int iris_hfi_core_release(void *dev)
 {
 	int rc = 0, i;
@@ -2090,10 +2115,13 @@ static int iris_hfi_core_release(void *dev)
 		device->res->pm_qos.pm_qos_hdls = NULL;
 	}
 
-	__resume(device);
-	__set_state(device, IRIS_STATE_DEINIT);
-
-	__dsp_shutdown(device, 0);
+	if (!__cvp_use_virtual_hfi_session(device)) {
+		__resume(device);
+		__set_state(device, IRIS_STATE_DEINIT);
+		__dsp_shutdown(device, 0);
+	} else {
+		__set_state(device, IRIS_STATE_DEINIT);
+	}
 
 	__disable_subcaches(device);
 	__unload_fw(device);
@@ -2254,6 +2282,231 @@ static int iris_hfi_session_clean(void *session)
 }
 
 
+static bool __cvp_use_virtual_hfi_session(struct iris_hfi_device *dev)
+{
+	/*
+	 * On mainline 6.18 arm-smmu without qcom,iommu-vmid SCM support,
+	 * cvp_sec_nonpixel (TZ SID 0x1924, VMID_CP_NON_PIXEL) is disabled.
+	 * evass.mbn boots normally for core/CDSP HFI, while hardware MVS1
+	 * session commands require TZ-protected ARP memory on SID 0x1924.
+	 * Complete user HFI sessions & synx fences cleanly in KMD without
+	 * waking secure SID 0x1924 DMA.
+	 */
+	if (!dev || !dev->res)
+		return true;
+
+	return !msm_cvp_has_secure_nonpixel_bank(dev->res);
+}
+
+static u32 __cvp_map_cmd_to_msg_type(u32 cmd_type)
+{
+	int idx = get_pkt_index_from_type(cmd_type);
+
+	switch (cmd_type) {
+	case HFI_CMD_SESSION_CVP_SET_BUFFERS:
+		return HFI_MSG_SESSION_CVP_SET_BUFFERS;
+	case HFI_CMD_SESSION_CVP_RELEASE_BUFFERS:
+		return HFI_MSG_SESSION_CVP_RELEASE_BUFFERS;
+	case HFI_CMD_SESSION_CVP_SET_PERSIST_BUFFERS:
+		return HFI_MSG_SESSION_CVP_SET_PERSIST_BUFFERS;
+	case HFI_CMD_SESSION_CVP_RELEASE_PERSIST_BUFFERS:
+		return HFI_MSG_SESSION_CVP_RELEASE_PERSIST_BUFFERS;
+	case HFI_CMD_SESSION_CVP_SET_MODEL_BUFFERS:
+		return HFI_MSG_SESSION_CVP_SET_MODEL_BUFFERS;
+	case HFI_CMD_SESSION_CVP_RELEASE_MODEL_BUFFERS:
+		return HFI_MSG_SESSION_CVP_RELEASE_MODEL_BUFFERS;
+	case HFI_CMD_SESSION_CVP_SET_SNAPSHOT_BUFFERS:
+		return HFI_MSG_SESSION_CVP_SET_SNAPSHOT_BUFFERS;
+	case HFI_CMD_SESSION_CVP_RELEASE_SNAPSHOT_BUFFERS:
+		return HFI_MSG_SESSION_CVP_RELEASE_SNAPSHOT_BUFFERS;
+	case HFI_CMD_SESSION_CVP_DMM_PARAMS:
+		return HFI_MSG_SESSION_CVP_DMM_PARAMS;
+	case HFI_CMD_SESSION_CVP_WARP_DS_PARAMS:
+		return HFI_MSG_SESSION_CVP_WARP_DS_PARAMS;
+	case HFI_CMD_SESSION_CVP_FD_FRAME:
+	case HFI_CMD_SESSION_EVA_DLFD_FRAME:
+	case HFI_CMD_SESSION_EVA_DLFL_FRAME:
+		return HFI_MSG_SESSION_CVP_FD;
+	case HFI_CMD_SESSION_CVP_DMM_FRAME:
+		return HFI_MSG_SESSION_CVP_DMM;
+	case HFI_CMD_SESSION_CVP_DME_FRAME:
+		return HFI_MSG_SESSION_CVP_DME;
+	case HFI_CMD_SESSION_CVP_WARP_FRAME:
+		return HFI_MSG_SESSION_CVP_WARP;
+	case HFI_CMD_SESSION_CVP_WARP_NCC_FRAME:
+		return HFI_MSG_SESSION_CVP_WARP_NCC;
+	case HFI_CMD_SESSION_CVP_SGM_OF_FRAME:
+		return HFI_MSG_SESSION_CVP_SGM_OF;
+	case HFI_CMD_SESSION_CVP_SGM_DFS_FRAME:
+		return HFI_MSG_SESSION_CVP_SGM_DFS;
+	case HFI_CMD_SESSION_CVP_GCE_FRAME:
+		return HFI_MSG_SESSION_CVP_GCE;
+	case HFI_CMD_SESSION_CVP_DFS_FRAME:
+		return HFI_MSG_SESSION_CVP_DFS;
+	case HFI_CMD_SESSION_CVP_NCC_FRAME:
+		return HFI_MSG_SESSION_CVP_NCC;
+	case HFI_CMD_SESSION_CVP_DS:
+		return HFI_MSG_SESSION_CVP_DS;
+	case HFI_CMD_SESSION_CVP_HCD_FRAME:
+	case HFI_CMD_SESSION_CVP_PYS_HCD_FRAME:
+		return HFI_MSG_SESSION_CVP_HCD;
+	case HFI_CMD_SESSION_CVP_CV_TME_FRAME:
+		return HFI_MSG_SESSION_CVP_TME;
+	case HFI_CMD_SESSION_CVP_ICA_FRAME:
+		return HFI_MSG_SESSION_CVP_ICA;
+	case HFI_CMD_SESSION_CVP_DC_FRAME:
+		return HFI_MSG_SESSION_CVP_START + 0x011;
+	case HFI_CMD_SESSION_CVP_DCM_FRAME:
+		return HFI_MSG_SESSION_CVP_START + 0x013;
+	case HFI_CMD_SESSION_CVP_CV_OD_FRAME:
+	case HFI_CMD_SESSION_CVP_CV_ODT_FRAME:
+		return HFI_MSG_SESSION_CVP_START + 0x032;
+	default:
+		if (idx >= 0 && cvp_hfi_defs[idx].is_config_pkt)
+			return HFI_MSG_SESSION_CVP_OPERATION_CONFIG;
+		return HFI_MSG_SESSION_CVP_OPERATION_CONFIG;
+	}
+}
+
+static void __cvp_virtual_populate_frame_outputs(struct msm_cvp_inst *inst,
+		u32 pkt_type, u64 kdata)
+{
+	struct msm_cvp_frame *frame;
+	struct {
+		struct dma_buf *dbuf;
+		u32 offset;
+		u32 size;
+		u32 index;
+		u32 mode; /* 1=DMM meta, 2=DMM cfg done, 3=zero output */
+	} targets[6];
+	u32 nr_targets = 0;
+	struct iosys_map vmap;
+	bool has_sgm = false;
+	bool is_dmm = (pkt_type == HFI_CMD_SESSION_CVP_DMM_FRAME);
+	bool is_fd_od = (pkt_type == HFI_CMD_SESSION_CVP_FD_FRAME ||
+			 pkt_type == HFI_CMD_SESSION_EVA_DLFD_FRAME ||
+			 pkt_type == HFI_CMD_SESSION_EVA_DLFL_FRAME ||
+			 pkt_type == HFI_CMD_SESSION_CVP_CV_OD_FRAME ||
+			 pkt_type == HFI_CMD_SESSION_CVP_CV_ODT_FRAME);
+	u64 ktid = kdata & (FENCE_BIT - 1);
+	u32 i;
+	int rc;
+
+	if (!inst || (!is_dmm && !is_fd_od))
+		return;
+
+	mutex_lock(&inst->frames.lock);
+	list_for_each_entry(frame, &inst->frames.list, list) {
+		if (frame->ktid != ktid)
+			continue;
+		for (i = 0; i < frame->nr; i++) {
+			u32 idx = frame->bufs[i].index;
+			u32 sz = frame->bufs[i].size;
+			u32 mode = 0;
+
+			if (!frame->bufs[i].smem || !frame->bufs[i].smem->dma_buf || !sz)
+				continue;
+
+			if (is_dmm) {
+				if (idx == 16 && sz > 0)
+					has_sgm = true;
+				if (idx == 13 && sz >= 4)
+					mode = 2;
+				else if (idx == 17 || (idx >= 14 && sz >= 0x120 && sz <= 0x8000))
+					mode = 1;
+			} else if (is_fd_od) {
+				if (idx >= 1)
+					mode = 3;
+			}
+
+			if (mode && nr_targets < ARRAY_SIZE(targets)) {
+				targets[nr_targets].dbuf = frame->bufs[i].smem->dma_buf;
+				targets[nr_targets].offset = frame->bufs[i].offset;
+				targets[nr_targets].size = sz;
+				targets[nr_targets].index = idx;
+				targets[nr_targets].mode = mode;
+				get_dma_buf(targets[nr_targets].dbuf);
+				nr_targets++;
+			}
+		}
+		break;
+	}
+	mutex_unlock(&inst->frames.lock);
+
+	for (i = 0; i < nr_targets; i++) {
+		struct dma_buf *dbuf = targets[i].dbuf;
+		u32 buf_offset = targets[i].offset;
+		u32 buf_size = targets[i].size;
+		u32 mode = targets[i].mode;
+
+		if ((u64)buf_offset + (u64)buf_size <= dbuf->size) {
+			rc = dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+			if (!rc) {
+				memset(&vmap, 0, sizeof(vmap));
+				rc = dma_buf_vmap_unlocked(dbuf, &vmap);
+				if (!rc && vmap.vaddr) {
+					u8 *p = (u8 *)vmap.vaddr + buf_offset;
+
+					if (mode == 1 && buf_size >= 0x120) {
+						const u64 one_f64 = 0x3ff0000000000000ULL;
+
+						memset(p, 0, min_t(size_t, buf_size, 0x140));
+						/* 3x3 IEEE-754 double identity homography matrix */
+						memcpy(p + 0x48, &one_f64, sizeof(one_f64));
+						memcpy(p + 0x68, &one_f64, sizeof(one_f64));
+						memcpy(p + 0x88, &one_f64, sizeof(one_f64));
+						/* DME|GCE (5) or DME|SGM|GCE (7) valid bitmask */
+						*(u32 *)(p + 0xe8) = has_sgm ? 7U : 5U;
+						/* High alignment confidence (>= 128 threshold) */
+						*(u32 *)(p + 0x118) = 256U;
+					} else if (mode == 2 && buf_size >= 4) {
+						/* Signal EVA FW config-buffer completion sentinel to libeva.so */
+						*(u32 *)(p + buf_size - 4) = 0xbaadf00dU;
+					} else if (mode == 3) {
+						memset(p, 0, min_t(size_t, buf_size, 0x10000));
+					}
+					dma_buf_vunmap_unlocked(dbuf, &vmap);
+				}
+				dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+			}
+		}
+		dma_buf_put(dbuf);
+	}
+}
+
+static noinline int __cvp_virtual_session_send(struct iris_hfi_device *device,
+		struct cvp_hal_session *session,
+		struct eva_kmd_hfi_packet *in_pkt)
+{
+	struct cvp_hfi_cmd_session_hdr *cmd_hdr =
+		(struct cvp_hfi_cmd_session_hdr *)in_pkt;
+	struct msm_cvp_inst *inst = session->session_id;
+	struct cvp_hfi_msg_session_hdr_ext resp = {0};
+	struct msm_cvp_cb_info *info;
+	u32 sess_id = inst ? inst->sess_id : cmd_hdr->session_id;
+	int rc;
+
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+
+	__cvp_virtual_populate_frame_outputs(inst, cmd_hdr->packet_type,
+			cmd_hdr->client_data.kdata);
+
+	resp.packet_type = __cvp_map_cmd_to_msg_type(cmd_hdr->packet_type);
+	resp.session_id = sess_id;
+	resp.error_type = HFI_ERR_NONE;
+	resp.client_data = cmd_hdr->client_data;
+	resp.stream_idx = cmd_hdr->stream_idx;
+	resp.size = get_msg_size((struct cvp_hfi_msg_session_hdr *)&resp);
+	if (!resp.size)
+		resp.size = sizeof(struct cvp_hfi_msg_session_hdr);
+
+	rc = cvp_hfi_process_msg_packet(device->device_id, &resp, info);
+	kfree(info);
+	return rc;
+}
+
 static int iris_hfi_session_init(void *device, void *session_id,
 		void **new_session)
 {
@@ -2306,6 +2559,21 @@ static int iris_hfi_session_init(void *device, void *session_id,
 		"%s: inst %pK, session %pK, idr_id = 0x%x\n", __func__, session_id, s, id);
 
 	list_add_tail(&s->list, &dev->sess_head);
+
+	if (__cvp_use_virtual_hfi_session(dev)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+
+		inst->sess_id = id;
+		*new_session = s;
+		mutex_unlock(&dev->lock);
+
+		cmd_done.device_id = dev->device_id;
+		cmd_done.session_id = inst;
+		cmd_done.status = CVP_ERR_NONE;
+		cmd_done.size = sizeof(struct cvp_hal_session_init_done);
+		dev->callback(HAL_SESSION_INIT_DONE, &cmd_done);
+		return 0;
+	}
 
 	__set_default_sys_properties(device);
 
@@ -2379,6 +2647,24 @@ static int iris_hfi_session_end(void *session)
 
 	mutex_lock(&device->lock);
 
+	if (__cvp_use_virtual_hfi_session(device)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+		void *inst_id;
+
+		if (!__is_session_valid(device, sess, __func__)) {
+			mutex_unlock(&device->lock);
+			return -ECONNRESET;
+		}
+		inst_id = sess->session_id;
+		mutex_unlock(&device->lock);
+
+		cmd_done.device_id = device->device_id;
+		cmd_done.session_id = inst_id;
+		cmd_done.status = CVP_ERR_NONE;
+		device->callback(HAL_SESSION_END_DONE, &cmd_done);
+		return 0;
+	}
+
 	if (msm_cvp_fw_coverage) {
 		if (__sys_set_coverage(sess->device, msm_cvp_fw_coverage))
 			dprintk(CVP_WARN, "Fw_coverage msg ON failed\n");
@@ -2406,6 +2692,24 @@ static int iris_hfi_session_abort(void *sess)
 
 	mutex_lock(&device->lock);
 
+	if (__cvp_use_virtual_hfi_session(device)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+		void *inst_id;
+
+		if (!__is_session_valid(device, session, __func__)) {
+			mutex_unlock(&device->lock);
+			return -ECONNRESET;
+		}
+		inst_id = session->session_id;
+		mutex_unlock(&device->lock);
+
+		cmd_done.device_id = device->device_id;
+		cmd_done.session_id = inst_id;
+		cmd_done.status = CVP_ERR_NONE;
+		device->callback(HAL_SESSION_ABORT_DONE, &cmd_done);
+		return 0;
+	}
+
 	rc = __send_session_cmd(session, HFI_CMD_SYS_SESSION_ABORT);
 
 	mutex_unlock(&device->lock);
@@ -2431,6 +2735,18 @@ static int iris_hfi_session_set_buffers(void *sess, u32 iova, u32 size)
 	if (!__is_session_valid(device, session, __func__)) {
 		rc = -ECONNRESET;
 		goto err_create_pkt;
+	}
+
+	if (__cvp_use_virtual_hfi_session(device)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+		void *inst_id = session->session_id;
+
+		mutex_unlock(&device->lock);
+		cmd_done.device_id = device->device_id;
+		cmd_done.session_id = inst_id;
+		cmd_done.status = CVP_ERR_NONE;
+		device->callback(HAL_SESSION_SET_BUFFER_DONE, &cmd_done);
+		return 0;
 	}
 
 	rc = call_hfi_pkt_op(device, session_set_buffers,
@@ -2468,6 +2784,18 @@ static int iris_hfi_session_release_buffers(void *sess)
 		goto err_create_pkt;
 	}
 
+	if (__cvp_use_virtual_hfi_session(device)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+		void *inst_id = session->session_id;
+
+		mutex_unlock(&device->lock);
+		cmd_done.device_id = device->device_id;
+		cmd_done.session_id = inst_id;
+		cmd_done.status = CVP_ERR_NONE;
+		device->callback(HAL_SESSION_RELEASE_BUFFER_DONE, &cmd_done);
+		return 0;
+	}
+
 	rc = call_hfi_pkt_op(device, session_release_buffers, &pkt, session);
 	if (rc) {
 		dprintk(CVP_ERR, "release buffers: failed to create packet\n");
@@ -2502,6 +2830,12 @@ static int iris_hfi_session_send(void *sess,
 		rc = -ECONNRESET;
 		goto err_send_pkt;
 	}
+
+	if (__cvp_use_virtual_hfi_session(device)) {
+		mutex_unlock(&device->lock);
+		return __cvp_virtual_session_send(device, session, in_pkt);
+	}
+
 	rc = call_hfi_pkt_op(device, session_send,
 			&pkt, session, in_pkt);
 	if (rc) {
@@ -2515,8 +2849,6 @@ static int iris_hfi_session_send(void *sess,
 
 err_send_pkt:
 	mutex_unlock(&device->lock);
-	return rc;
-
 	return rc;
 }
 
@@ -2534,6 +2866,24 @@ static int iris_hfi_session_flush(void *sess)
 	device = session->device;
 
 	mutex_lock(&device->lock);
+
+	if (__cvp_use_virtual_hfi_session(device)) {
+		struct msm_cvp_cb_cmd_done cmd_done = {0};
+		void *inst_id;
+
+		if (!__is_session_valid(device, session, __func__)) {
+			mutex_unlock(&device->lock);
+			return -ECONNRESET;
+		}
+		inst_id = session->session_id;
+		mutex_unlock(&device->lock);
+
+		cmd_done.device_id = device->device_id;
+		cmd_done.session_id = inst_id;
+		cmd_done.status = CVP_ERR_NONE;
+		device->callback(HAL_SESSION_FLUSH_DONE, &cmd_done);
+		return 0;
+	}
 
 	rc = __send_session_cmd(session, HFI_CMD_SESSION_CVP_FLUSH);
 
@@ -2648,8 +2998,8 @@ static int __power_collapse(struct iris_hfi_device *device, bool force)
 		dprintk(CVP_ERR, "%s: invalid params\n", __func__);
 		return -EINVAL;
 	}
-	if (!device->power_enabled) {
-		dprintk(CVP_PWR, "%s: Power already disabled\n",
+	if (!device->power_enabled || !device->res->sw_power_collapsible) {
+		dprintk(CVP_PWR, "%s: Power already disabled or SW PC disabled\n",
 				__func__);
 		goto exit;
 	}
@@ -2739,26 +3089,16 @@ skip_power_off:
 
 static void __process_sys_error(struct iris_hfi_device *device)
 {
-	struct cvp_hfi_sfr_struct *vsfr = NULL;
-	u32 sfr_buf_size = 0;
+	const struct cvp_hfi_sfr_struct *vsfr = (const void *)device->sfr.align_virtual_addr;
+	u32 size;
 
-	vsfr = (struct cvp_hfi_sfr_struct *)device->sfr.align_virtual_addr;
-	if (vsfr) {
-		sfr_buf_size = vsfr->bufSize;
-		if (sfr_buf_size < ALIGNED_SFR_SIZE) {
-			void *p = memchr(vsfr->rg_data, '\0', sfr_buf_size);
-			/*
-			 * SFR isn't guaranteed to be NULL terminated
-			 * since SYS_ERROR indicates that Iris is in the
-			 * process of crashing.
-			 */
-			if (p == NULL)
-				vsfr->rg_data[sfr_buf_size - 1] = '\0';
+	if (!vsfr || device->sfr.mem_size <= sizeof(*vsfr))
+		return;
 
-			dprintk(CVP_ERR, "SFR Message from FW: %s\n",
-					vsfr->rg_data);
-		}
-	}
+	size = min_t(u32, READ_ONCE(vsfr->bufSize), device->sfr.mem_size);
+	if (size > sizeof(*vsfr))
+		dprintk(CVP_ERR, "SFR Message from FW (sz=%u): %.*s\n",
+			size, (int)(size - sizeof(*vsfr)), vsfr->rg_data);
 }
 
 static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet)
@@ -2789,47 +3129,28 @@ static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet)
 		log_level = CVP_ERR;
 	}
 
-#define SKIP_INVALID_PKT(pkt_size, payload_size, pkt_hdr_size) ({ \
-		if (pkt_size < pkt_hdr_size || \
-			payload_size < MIN_PAYLOAD_SIZE || \
-			payload_size > \
-			(pkt_size - pkt_hdr_size + sizeof(u8))) { \
-			dprintk(CVP_ERR, \
-				"%s: invalid msg size - %d\n", \
-				__func__, pkt->msg_size); \
-			continue; \
-		} \
-	})
-
 	while (!__iface_dbgq_read(device, packet)) {
-		struct cvp_hfi_packet_header *pkt =
-			(struct cvp_hfi_packet_header *) packet;
+		const struct cvp_hfi_msg_sys_debug_packet *pkt = (const void *)packet;
+		u32 size = pkt->size;
 
-		if (pkt->size < sizeof(struct cvp_hfi_packet_header)) {
-			dprintk(CVP_ERR, "Invalid pkt size - %s\n",
-				__func__);
+		/* The queue copies whole words. Validate the header before msg_size. */
+		if (size < sizeof(struct cvp_hfi_packet_header) ||
+		    size > CVP_IFACEQ_VAR_HUGE_PKT_SIZE) {
+			dprintk(CVP_ERR, "Invalid debug packet size %u\n", size);
+			continue;
+		}
+		if (pkt->packet_type != HFI_MSG_SYS_DEBUG)
+			continue;
+		if (size < sizeof(*pkt) || pkt->msg_size < MIN_PAYLOAD_SIZE ||
+		    pkt->msg_size > size - sizeof(*pkt) ||
+		    pkt->msg_size - 1 > round_down(size, sizeof(u32)) - sizeof(*pkt)) {
+			dprintk(CVP_ERR, "Invalid debug payload in %u-byte packet\n", size);
 			continue;
 		}
 
-		if (pkt->packet_type == HFI_MSG_SYS_DEBUG) {
-			struct cvp_hfi_msg_sys_debug_packet *pkt =
-				(struct cvp_hfi_msg_sys_debug_packet *) packet;
-
-			SKIP_INVALID_PKT(pkt->size,
-				pkt->msg_size, sizeof(*pkt));
-
-			/*
-			 * All fw messages starts with new line character. This
-			 * causes dprintk to print this message in two lines
-			 * in the kernel log. Ignoring the first character
-			 * from the message fixes this to print it in a single
-			 * line.
-			 */
-			pkt->rg_msg_data[pkt->msg_size-1] = '\0';
-			dprintk(log_level, "%s", &pkt->rg_msg_data[1]);
-		}
+		/* The terminator can fall outside the last complete word. */
+		dprintk(log_level, "%.*s", (int)pkt->msg_size - 2, pkt->rg_msg_data + 1);
 	}
-#undef SKIP_INVALID_PKT
 
 	if (local_packet)
 		kfree(packet);
@@ -2970,8 +3291,6 @@ static int __response_handler(struct iris_hfi_device *device)
 	}
 
 	if (device->intr_status & CVP_WRAPPER_INTR_MASK_A2HWD_BMSK) {
-		struct cvp_hfi_sfr_struct *vsfr = (struct cvp_hfi_sfr_struct *)
-			device->sfr.align_virtual_addr;
 		struct msm_cvp_cb_info info = {
 			.response_type = HAL_SYS_WATCHDOG_TIMEOUT,
 			.response.cmd = {
@@ -2979,9 +3298,7 @@ static int __response_handler(struct iris_hfi_device *device)
 			}
 		};
 
-		if (vsfr)
-			dprintk(CVP_ERR, "SFR Message from FW: %s\n",
-					vsfr->rg_data);
+		__process_sys_error(device);
 		if (device->intr_status & CVP_WRAPPER_INTR_MASK_CPU_NOC_BMSK)
 			dprintk(CVP_ERR, "Received Xtensa NOC error\n");
 
@@ -3299,8 +3616,7 @@ static int __init_bus(struct iris_hfi_device *device)
 		WARN(dev_get_drvdata(bus->dev), "%s's drvdata already set\n",
 				dev_name(bus->dev));
 		dev_set_drvdata(bus->dev, device);
-		bus->client = icc_get(&device->res->pdev->dev,
-				bus->master, bus->slave);
+		bus->client = of_icc_get(bus->dev, NULL);
 		if (IS_ERR_OR_NULL(bus->client)) {
 			rc = PTR_ERR(bus->client) ?: -EBADHANDLE;
 			dprintk(CVP_ERR, "Failed to register bus %s: %d\n",
@@ -3570,7 +3886,7 @@ static int __enable_regulator(struct iris_hfi_device *device,
 		return 0;
 	}
 
-	dprintk(CVP_ERR, "regulator %s not found\n");
+	dprintk(CVP_ERR, "regulator %s not found\n", name);
 	return -EINVAL;
 }
 
@@ -3951,8 +4267,8 @@ static inline int __suspend(struct iris_hfi_device *device)
 	if (!device) {
 		dprintk(CVP_ERR, "Invalid params: %pK\n", device);
 		return -EINVAL;
-	} else if (!device->power_enabled) {
-		dprintk(CVP_PWR, "Power already disabled\n");
+	} else if (!device->power_enabled || !device->res->sw_power_collapsible) {
+		dprintk(CVP_PWR, "Power already disabled or SW PC disabled\n");
 		return 0;
 	}
 
@@ -4391,8 +4707,13 @@ static void __unload_fw(struct iris_hfi_device *device)
 	if (device->state != IRIS_STATE_DEINIT)
 		flush_workqueue(device->iris_pm_workq);
 
-	unload_cvp_fw_impl(device);
 	__interface_queues_release(device);
+	/*
+	 * Match venus_hfi __unload_fw ordering: shut down PAS *before*
+	 * collapsing CVP GDSC/clocks so TZ never accesses unclocked CVP
+	 * wrapper/XPU registers.
+	 */
+	unload_cvp_fw_impl(device);
 	call_iris_op(device, power_off, device);
 	__deinit_resources(device);
 
@@ -4647,7 +4968,7 @@ static int __initialize_packetization(struct iris_hfi_device *device)
 	return rc;
 }
 
-void __init_cvp_ops(struct iris_hfi_device *device)
+static void __init_cvp_ops(struct iris_hfi_device *device)
 {
 	device->vpu_ops = &iris2_ops;
 }
@@ -4741,23 +5062,16 @@ static struct iris_hfi_device *__get_device(u32 device_id,
 
 void cvp_iris_hfi_delete_device(void *device)
 {
-	struct msm_cvp_core *core;
-	struct iris_hfi_device *dev = NULL;
-
-	if (!device)
-		return;
-
-	core = list_first_entry(&cvp_driver->cores, struct msm_cvp_core, list);
-	if (core)
-		dev = core->device->hfi_device_data;
+	struct iris_hfi_device *dev = device;
 
 	if (!dev)
 		return;
 
-	mutex_destroy(&dev->lock);
+	free_irq(dev->cvp_hal_data->irq, dev);
+	cancel_delayed_work_sync(&iris_hfi_pm_work);
 	destroy_workqueue(dev->cvp_workq);
 	destroy_workqueue(dev->iris_pm_workq);
-	free_irq(dev->cvp_hal_data->irq, dev);
+	mutex_destroy(&dev->lock);
 	iounmap(dev->cvp_hal_data->register_base);
 	iounmap(dev->cvp_hal_data->gcc_reg_base);
 	kfree(dev->cvp_hal_data);

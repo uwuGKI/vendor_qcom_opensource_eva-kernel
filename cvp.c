@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/ioctl.h>
+#include <linux/iommu.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -105,7 +106,8 @@ static int read_platform_resources(struct msm_cvp_core *core,
 	if (pdev->dev.of_node) {
 		/* Target supports DT, parse from it */
 		rc = cvp_read_platform_resources_from_drv_data(core);
-		rc = cvp_read_platform_resources_from_dt(&core->resources);
+		if (!rc)
+			rc = cvp_read_platform_resources_from_dt(&core->resources);
 	} else {
 		dprintk(CVP_ERR, "pdev node is NULL\n");
 		rc = -EINVAL;
@@ -316,9 +318,7 @@ static struct attribute *msm_cvp_core_attrs[] = {
 		NULL
 };
 
-static struct attribute_group msm_cvp_core_attr_group = {
-		.attrs = msm_cvp_core_attrs,
-};
+ATTRIBUTE_GROUPS(msm_cvp_core);
 
 static const struct of_device_id msm_cvp_plat_match[] = {
 	{.compatible = "qcom,msm-cvp"},
@@ -328,157 +328,130 @@ static const struct of_device_id msm_cvp_plat_match[] = {
 	{}
 };
 
+static void msm_cvp_depopulate(struct msm_cvp_core *core)
+{
+	struct context_bank_info *cb;
+
+	list_for_each_entry(cb, &core->resources.context_banks, list)
+		iommu_set_fault_handler(cb->domain, NULL, NULL);
+	of_platform_depopulate(&core->resources.pdev->dev);
+}
+
 static int msm_probe_cvp_device(struct platform_device *pdev)
 {
-	int rc = 0;
 	struct msm_cvp_core *core;
-
-	if (!cvp_driver) {
-		dprintk(CVP_ERR, "Invalid cvp driver\n");
-		return -EINVAL;
-	}
+	int rc;
 
 	core = kzalloc(sizeof(*core), GFP_KERNEL);
 	if (!core)
 		return -ENOMEM;
 
 	core->platform_data = cvp_get_drv_data(&pdev->dev);
-	dev_set_drvdata(&pdev->dev, core);
-	rc = msm_cvp_initialize_core(pdev, core);
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to init core\n");
-		goto err_core_init;
+	if (!core->platform_data) {
+		rc = -ENODEV;
+		goto free_core;
 	}
+
+	rc = msm_cvp_initialize_core(pdev, core);
+	if (rc)
+		goto free_core;
 
 	core->id = MSM_CORE_CVP;
+	platform_set_drvdata(pdev, core);
 
-	rc = alloc_chrdev_region(&core->dev_num, 0, 1, DRIVER_NAME);
-	if (rc < 0) {
-		dprintk(CVP_ERR, "alloc_chrdev_region failed: %d\n",
-				rc);
-		goto err_alloc_chrdev;
-	}
-
-	core->class = class_create(THIS_MODULE, CLASS_NAME);
-	if (IS_ERR(core->class)) {
-		rc = PTR_ERR(core->class);
-		dprintk(CVP_ERR, "class_create failed: %d\n",
-				rc);
-		goto err_class_create;
-	}
-
-	core->dev = device_create(core->class, NULL,
-		core->dev_num, NULL, DRIVER_NAME);
-	if (IS_ERR(core->dev)) {
-		rc = PTR_ERR(core->dev);
-		dprintk(CVP_ERR, "device_create failed: %d\n",
-				rc);
-		goto err_device_create;
-	}
-	dev_set_drvdata(core->dev, core);
-
-	cdev_init(&core->cdev, &cvp_fops);
-	rc = cdev_add(&core->cdev,
-			MKDEV(MAJOR(core->dev_num), 0), 1);
-	if (rc < 0) {
-		dprintk(CVP_ERR, "cdev_add failed: %d\n",
-				rc);
-		goto error_cdev_add;
-	}
-
-	/* finish setting up the 'core' */
 	mutex_lock(&cvp_driver->lock);
-	if (cvp_driver->num_cores + 1 > MSM_CVP_CORES_MAX) {
+	if (cvp_driver->num_cores >= MSM_CVP_CORES_MAX) {
 		mutex_unlock(&cvp_driver->lock);
-		dprintk(CVP_ERR, "Maximum cores already exist, core_no = %d\n",
-				cvp_driver->num_cores);
-		goto err_cores_exceeded;
+		rc = -EBUSY;
+		goto destroy_idr;
 	}
 	cvp_driver->num_cores++;
 	mutex_unlock(&cvp_driver->lock);
 
-	rc = sysfs_create_group(&core->dev->kobj, &msm_cvp_core_attr_group);
-	if (rc) {
-		dprintk(CVP_ERR,
-				"Failed to create attributes\n");
-		goto err_cores_exceeded;
+	rc = alloc_chrdev_region(&core->dev_num, 0, 1, DRIVER_NAME);
+	if (rc)
+		goto release_core;
+
+	core->class = class_create(CLASS_NAME);
+	if (IS_ERR(core->class)) {
+		rc = PTR_ERR(core->class);
+		goto unregister_chrdev;
 	}
 
-	/* VM manager shall be started before HFI init */
-	vm_manager.vm_ops->vm_start(core);
+	rc = vm_manager.vm_ops->vm_start(core);
+	if (rc)
+		goto destroy_class;
 
 	core->device = cvp_hfi_initialize(core->hfi_type, core->id,
 				&core->resources, &cvp_handle_cmd_response);
 	if (IS_ERR_OR_NULL(core->device)) {
-		mutex_lock(&cvp_driver->lock);
-		cvp_driver->num_cores--;
-		mutex_unlock(&cvp_driver->lock);
-
 		rc = PTR_ERR(core->device) ?: -EBADHANDLE;
-		if (rc != -EPROBE_DEFER)
-			dprintk(CVP_ERR, "Failed to create HFI device\n");
-		else
-			dprintk(CVP_CORE, "msm_cvp: request probe defer\n");
-		goto err_hfi_initialize;
+		goto destroy_class;
 	}
 
 	cvp_synx_ftbl_init(core);
 
+	rc = of_platform_populate(pdev->dev.of_node, msm_cvp_plat_match,
+			NULL, &pdev->dev);
+	if (rc)
+		goto deinit_hfi;
+
+	atomic64_set(&core->kernel_trans_id, ARRAY_SIZE(cvp_hfi_defs));
+	cvp_driver->sku_version = core->resources.sku_version;
 	mutex_lock(&cvp_driver->lock);
 	list_add_tail(&core->list, &cvp_driver->cores);
 	mutex_unlock(&cvp_driver->lock);
 
-	cvp_driver->debugfs_root = msm_cvp_debugfs_init_drv();
-	if (!cvp_driver->debugfs_root)
-		dprintk(CVP_ERR, "Failed to create debugfs for msm_cvp\n");
-
-	core->debugfs_root = msm_cvp_debugfs_init_core(
-		core, cvp_driver->debugfs_root);
-
-	cvp_driver->sku_version = core->resources.sku_version;
-
-	dprintk(CVP_CORE, "populating sub devices\n");
-	/*
-	 * Trigger probe for each sub-device i.e. qcom,msm-cvp,context-bank.
-	 * When msm_cvp_probe is called for each sub-device, parse the
-	 * context-bank details and store it in core->resources.context_banks
-	 * list.
-	 */
-	rc = of_platform_populate(pdev->dev.of_node, msm_cvp_plat_match, NULL,
-			&pdev->dev);
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to trigger probe for sub-devices\n");
-		goto err_fail_sub_device_probe;
-	}
-
-	atomic64_set(&core->kernel_trans_id, ARRAY_SIZE(cvp_hfi_defs));
-
 	if (core->resources.dsp_enabled) {
 		rc = cvp_dsp_device_init();
 		if (rc)
-			dprintk(CVP_WARN, "Failed to initialize DSP driver\n");
-	} else {
-		dprintk(CVP_DSP, "DSP interface not enabled\n");
+			goto del_core;
 	}
 
-	return rc;
+	cdev_init(&core->cdev, &cvp_fops);
+	rc = cdev_add(&core->cdev, core->dev_num, 1);
+	if (rc)
+		goto stop_dsp;
 
-err_fail_sub_device_probe:
-	cvp_hfi_deinitialize(core->hfi_type, core->device);
-	debugfs_remove_recursive(cvp_driver->debugfs_root);
-err_hfi_initialize:
-err_cores_exceeded:
+	core->dev = device_create_with_groups(core->class, NULL,
+			core->dev_num, core, msm_cvp_core_groups, DRIVER_NAME);
+	if (IS_ERR(core->dev)) {
+		rc = PTR_ERR(core->dev);
+		goto del_cdev;
+	}
+
+	cvp_driver->debugfs_root = msm_cvp_debugfs_init_drv();
+	core->debugfs_root = msm_cvp_debugfs_init_core(core,
+			cvp_driver->debugfs_root);
+	return 0;
+
+del_cdev:
 	cdev_del(&core->cdev);
-error_cdev_add:
-	device_destroy(core->class, core->dev_num);
-err_device_create:
+stop_dsp:
+	if (core->resources.dsp_enabled)
+		cvp_dsp_device_exit();
+del_core:
+	mutex_lock(&cvp_driver->lock);
+	list_del(&core->list);
+	mutex_unlock(&cvp_driver->lock);
+deinit_hfi:
+	cancel_work_sync(&core->ssr_work);
+	cancel_delayed_work_sync(&core->fw_unload_work);
+	cvp_hfi_deinitialize(core->hfi_type, core->device);
+	msm_cvp_depopulate(core);
+destroy_class:
 	class_destroy(core->class);
-err_class_create:
+unregister_chrdev:
 	unregister_chrdev_region(core->dev_num, 1);
-err_alloc_chrdev:
-	sysfs_remove_group(&pdev->dev.kobj, &msm_cvp_core_attr_group);
-err_core_init:
-	dev_set_drvdata(&pdev->dev, NULL);
+release_core:
+	mutex_lock(&cvp_driver->lock);
+	cvp_driver->num_cores--;
+	mutex_unlock(&cvp_driver->lock);
+destroy_idr:
+	msm_cvp_free_platform_resources(&core->resources);
+	idr_destroy(&core->sess_idr);
+	platform_set_drvdata(pdev, NULL);
+free_core:
 	kfree(core);
 	return rc;
 }
@@ -523,36 +496,37 @@ static int msm_cvp_probe(struct platform_device *pdev)
 	return -EINVAL;
 }
 
-static int msm_cvp_remove(struct platform_device *pdev)
+static void msm_cvp_remove(struct platform_device *pdev)
 {
-	int rc = 0;
 	struct msm_cvp_core *core;
 
-	if (!pdev) {
-		dprintk(CVP_ERR, "%s invalid input %pK", __func__, pdev);
-		return -EINVAL;
-	}
+	if (!of_device_is_compatible(pdev->dev.of_node, "qcom,msm-cvp"))
+		return;
 
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,msm-cvp"))
-		core = dev_get_drvdata(&pdev->dev);
-	else
-		core = dev_get_drvdata(pdev->dev.parent);
+	core = platform_get_drvdata(pdev);
+	device_destroy(core->class, core->dev_num);
+	cdev_del(&core->cdev);
+	class_destroy(core->class);
+	unregister_chrdev_region(core->dev_num, 1);
 
-	if (!core) {
-		dprintk(CVP_ERR, "%s invalid core", __func__);
-		return -EINVAL;
-	}
+	debugfs_remove_recursive(cvp_driver->debugfs_root);
+	cvp_driver->debugfs_root = NULL;
+	if (core->resources.dsp_enabled)
+		cvp_dsp_device_exit();
 
+	cancel_work_sync(&core->ssr_work);
+	cancel_delayed_work_sync(&core->fw_unload_work);
 	cvp_hfi_deinitialize(core->hfi_type, core->device);
+	msm_cvp_depopulate(core);
 	msm_cvp_free_platform_resources(&core->resources);
-	sysfs_remove_group(&pdev->dev.kobj, &msm_cvp_core_attr_group);
-	dev_set_drvdata(&pdev->dev, NULL);
+
+	mutex_lock(&cvp_driver->lock);
+	list_del(&core->list);
+	cvp_driver->num_cores--;
+	mutex_unlock(&cvp_driver->lock);
 	idr_destroy(&core->sess_idr);
-	mutex_destroy(&core->idr_mtx);
-	mutex_destroy(&core->lock);
-	mutex_destroy(&core->clk_lock);
+	platform_set_drvdata(pdev, NULL);
 	kfree(core);
-	return rc;
 }
 
 static int msm_cvp_pm_suspend(struct device *dev)
@@ -605,6 +579,7 @@ static struct platform_driver msm_cvp_driver = {
 		.name = "msm_cvp",
 		.of_match_table = msm_cvp_plat_match,
 		.pm = &msm_cvp_pm_ops,
+		.suppress_bind_attrs = true,
 	},
 };
 
@@ -622,34 +597,38 @@ static int __init msm_cvp_init(void)
 	INIT_LIST_HEAD(&cvp_driver->cores);
 	mutex_init(&cvp_driver->lock);
 
-	rc = platform_driver_register(&msm_cvp_driver);
-	if (rc) {
-		dprintk(CVP_ERR,
-			"Failed to register platform driver\n");
-		kfree(cvp_driver);
-		cvp_driver = NULL;
-		return rc;
-	}
-
 	cvp_driver->msg_cache.cache = KMEM_CACHE(cvp_session_msg, 0);
 	cvp_driver->frame_cache.cache = KMEM_CACHE(msm_cvp_frame, 0);
 	cvp_driver->buf_cache.cache = KMEM_CACHE(cvp_internal_buf, 0);
 	cvp_driver->smem_cache.cache = KMEM_CACHE(msm_cvp_smem, 0);
 
+	if (!cvp_driver->msg_cache.cache || !cvp_driver->frame_cache.cache ||
+	    !cvp_driver->buf_cache.cache || !cvp_driver->smem_cache.cache) {
+		rc = -ENOMEM;
+		goto free_caches;
+	}
+
+	rc = platform_driver_register(&msm_cvp_driver);
+	if (!rc)
+		return 0;
+
+free_caches:
+	kmem_cache_destroy(cvp_driver->msg_cache.cache);
+	kmem_cache_destroy(cvp_driver->frame_cache.cache);
+	kmem_cache_destroy(cvp_driver->buf_cache.cache);
+	kmem_cache_destroy(cvp_driver->smem_cache.cache);
+	kfree(cvp_driver);
+	cvp_driver = NULL;
 	return rc;
 }
 
 static void __exit msm_cvp_exit(void)
 {
-	cvp_dsp_device_exit();
+	platform_driver_unregister(&msm_cvp_driver);
 	kmem_cache_destroy(cvp_driver->msg_cache.cache);
 	kmem_cache_destroy(cvp_driver->frame_cache.cache);
 	kmem_cache_destroy(cvp_driver->buf_cache.cache);
 	kmem_cache_destroy(cvp_driver->smem_cache.cache);
-
-	platform_driver_unregister(&msm_cvp_driver);
-	debugfs_remove_recursive(cvp_driver->debugfs_root);
-	mutex_destroy(&cvp_driver->lock);
 	kfree(cvp_driver);
 	cvp_driver = NULL;
 }
@@ -658,4 +637,6 @@ module_init(msm_cvp_init);
 module_exit(msm_cvp_exit);
 
 MODULE_SOFTDEP("pre: msm-mmrm");
+MODULE_DESCRIPTION("Qualcomm EVA accelerator");
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS("DMA_BUF");

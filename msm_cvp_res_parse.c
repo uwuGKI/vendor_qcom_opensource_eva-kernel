@@ -457,19 +457,6 @@ static int msm_cvp_populate_bus(struct device *dev,
 		goto err_bus;
 	}
 
-	rc = of_property_read_u32(dev->of_node, "qcom,bus-master",
-			&bus->master);
-	if (rc) {
-		dprintk(CVP_ERR, "'qcom,bus-master' not found in node\n");
-		goto err_bus;
-	}
-
-	rc = of_property_read_u32(dev->of_node, "qcom,bus-slave", &bus->slave);
-	if (rc) {
-		dprintk(CVP_ERR, "'qcom,bus-slave' not found in node\n");
-		goto err_bus;
-	}
-
 	rc = of_property_read_string(dev->of_node, "qcom,bus-governor",
 			&bus->governor);
 	if (rc) {
@@ -497,8 +484,8 @@ static int msm_cvp_populate_bus(struct device *dev,
 
 	buses->count++;
 	bus->dev = dev;
-	dprintk(CVP_CORE, "Found bus %s [%d->%d] with governor %s\n",
-			bus->name, bus->master, bus->slave, bus->governor);
+	dprintk(CVP_CORE, "Found bus %s with governor %s\n",
+			bus->name, bus->governor);
 err_bus:
 	return rc;
 }
@@ -577,7 +564,7 @@ static int msm_cvp_load_regulator_table(
 					"Failed to alloc memory for regulator name\n");
 			goto err_reg_name_alloc;
 		}
-		strlcpy(rinfo->name, domains_property->name,
+		strscpy(rinfo->name, domains_property->name,
 			(supply - domains_property->name) + 1);
 
 		rinfo->has_hw_power_collapse = of_property_read_bool(
@@ -842,8 +829,9 @@ int cvp_read_platform_resources_from_dt(
 	res->register_base = kres ? kres->start : -1;
 	res->register_size = kres ? (kres->end + 1 - kres->start) : -1;
 
-	kres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	res->irq = kres ? kres->start : -1;
+	rc = platform_get_irq_optional(pdev, 0);
+	res->irq = (rc > 0) ? rc : -1;
+	rc = 0;
 
 	rc = msm_cvp_load_subcache_info(res);
 	if (rc)
@@ -921,7 +909,7 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 		struct context_bank_info *cb, struct device *dev)
 {
 	int rc = 0;
-	struct bus_type *bus;
+	const struct bus_type *bus;
 
 	if (!dev || !cb || !res) {
 		dprintk(CVP_ERR,
@@ -947,6 +935,25 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
 	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
+	if (cb->addr_range.size) {
+		u64 dma_limit = (u64)cb->addr_range.start +
+				(u64)cb->addr_range.size - 1ULL;
+		/*
+		 * Linux 6.18 dma-iommu allocates IOVAs top-down from
+		 * min(*dev->dma_mask, dev->bus_dma_limit). EVA's 32-bit
+		 * Xtensa controller reserves >= 0x80000000 for internal
+		 * registers/QDSS (QDSS_IOVA_START = 0x80001000). Clamp
+		 * non-secure HLOS cb dma_limit to 0x7fffffff (848 MB pool)
+		 * and populate dev->bus_dma_limit.
+		 */
+		if (!cb->is_secure && cb->addr_range.start < 0x80000000U &&
+		    dma_limit > 0x7fffffffULL)
+			dma_limit = 0x7fffffffULL;
+		if (!dev->dma_mask)
+			dev->dma_mask = &dev->coherent_dma_mask;
+		dma_set_mask_and_coherent(dev, dma_limit);
+		dev->bus_dma_limit = dma_limit;
+	}
 
 	dprintk(CVP_CORE, "Attached %s and created mapping\n", dev_name(dev));
 	dprintk(CVP_CORE,
@@ -960,7 +967,7 @@ remove_cb:
 	return rc;
 }
 
-int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
+static int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
 		struct device *dev, unsigned long iova, int flags, void *token)
 {
 	struct msm_cvp_core *core = token;
